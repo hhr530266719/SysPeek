@@ -1,0 +1,177 @@
+import Darwin
+import Foundation
+
+/// Interface counters read straight out of the routing table.
+///
+/// `sysctl(NET_RT_IFLIST2)` is preferred over `getifaddrs` for one reason: it
+/// writes into a buffer we own and reuse forever, so a 1 Hz sampler performs
+/// zero heap allocations. `getifaddrs` mallsocates and frees the whole interface
+/// list on every single call.
+public final class NetworkSampler {
+    private struct Counters {
+        var received: UInt64
+        var sent: UInt64
+    }
+
+    private struct InterfaceSnapshot {
+        var name: String
+        var counters: Counters
+        var packetsReceived: UInt64
+        var packetsSent: UInt64
+        var inputErrors: UInt64
+        var outputErrors: UInt64
+        var isLoopback: Bool
+        var isUp: Bool
+    }
+
+    private var buffer = [UInt8]()
+    private var previous: [String: Counters] = [:]
+    private var lastTimestamp: UInt64 = 0
+
+    public init() {}
+
+    public func sample() -> NetworkSample {
+        let now = MachClock.now()
+        let wall = lastTimestamp == 0 ? 0 : machDeltaToSeconds(counterDelta(now, lastTimestamp))
+        lastTimestamp = now
+
+        var result = NetworkSample()
+        let interfaces = readInterfaces()
+        guard !interfaces.isEmpty else { return result }
+
+        var next = [String: Counters](minimumCapacity: interfaces.count)
+        var list = [NetworkInterfaceSample]()
+        list.reserveCapacity(interfaces.count)
+
+        for interface in interfaces {
+            next[interface.name] = interface.counters
+
+            var item = NetworkInterfaceSample()
+            item.name = interface.name
+            item.totalReceived = interface.counters.received
+            item.totalSent = interface.counters.sent
+            item.packetsReceived = interface.packetsReceived
+            item.packetsSent = interface.packetsSent
+            item.inputErrors = interface.inputErrors
+            item.outputErrors = interface.outputErrors
+            item.isLoopback = interface.isLoopback
+            item.isUp = interface.isUp
+
+            if wall > 0, let last = previous[interface.name] {
+                item.received = Double(Self.wrappingDelta(interface.counters.received, last.received)) / wall
+                item.sent = Double(Self.wrappingDelta(interface.counters.sent, last.sent)) / wall
+            }
+
+            list.append(item)
+        }
+
+        previous = next
+
+        // Loopback traffic is excluded from the headline numbers: it is real
+        // work, but counting it makes "network usage" double-count local IPC.
+        for item in list where !item.isLoopback {
+            result.received += item.received
+            result.sent += item.sent
+            result.totalReceived += item.totalReceived
+            result.totalSent += item.totalSent
+        }
+
+        list.sort { $0.name < $1.name }
+        result.interfaces = list
+        return result
+    }
+
+    // MARK: - Parsing
+
+    /// Delta that tolerates a 32-bit wrap.
+    ///
+    /// macOS truncates the interface byte counters to 32 bits on the way out of
+    /// the kernel: `ifi_ibytes` for an interface that has moved 17.8 GB reads
+    /// back as 644 MB (the value modulo 2^32). Both `NET_RT_IFLIST2` and
+    /// `getifaddrs` show the truncated value, and the high bits are simply not
+    /// reachable unprivileged — only `netstat` appears to recover them.
+    ///
+    /// That makes *rates* exact (a delta of the low 32 bits is still the true
+    /// delta, as long as less than 4 GB moved between two samples) but it means
+    /// a busy interface wraps every few gigabytes. A plain subtraction would go
+    /// negative once per wrap, which `counterDelta` clamps to zero and shows as
+    /// a one-tick stall. Reconstructing the wrap keeps the series continuous.
+    @inline(__always)
+    static func wrappingDelta(_ current: UInt64, _ previous: UInt64) -> UInt64 {
+        if current >= previous { return current - previous }
+        let low = UInt64(UInt32(truncatingIfNeeded: previous))
+        let high = UInt64(UInt32(truncatingIfNeeded: current))
+        return (UInt64(UInt32.max) - low) + 1 + high
+    }
+
+    private func readInterfaces() -> [InterfaceSnapshot] {
+        var mib: [Int32] = [CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0]
+
+        var length = 0
+        guard sysctl(&mib, 6, nil, &length, nil, 0) == 0, length > 0 else { return [] }
+        // Grow only; in steady state this never reallocates.
+        if buffer.count < length {
+            buffer = [UInt8](repeating: 0, count: length + 4096)
+        }
+
+        guard sysctl(&mib, 6, &buffer, &length, nil, 0) == 0 else { return [] }
+
+        var interfaces = [InterfaceSnapshot]()
+        interfaces.reserveCapacity(16)
+
+        buffer.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var offset = 0
+
+            while offset + MemoryLayout<if_msghdr2>.size <= length {
+                let header = base.advanced(by: offset).assumingMemoryBound(to: if_msghdr2.self)
+                let messageLength = Int(header.pointee.ifm_msglen)
+                guard messageLength > 0 else { break }
+
+                if Int32(header.pointee.ifm_type) == RTM_IFINFO2, Int32(header.pointee.ifm_addrs) & RTA_IFP != 0 {
+                    let name = interfaceName(base: base, headerOffset: offset, limit: length)
+                    if !name.isEmpty {
+                        let data = header.pointee.ifm_data
+                        let flags = header.pointee.ifm_flags
+                        interfaces.append(
+                            InterfaceSnapshot(
+                                name: name,
+                                counters: Counters(received: data.ifi_ibytes, sent: data.ifi_obytes),
+                                packetsReceived: data.ifi_ipackets,
+                                packetsSent: data.ifi_opackets,
+                                inputErrors: data.ifi_ierrors,
+                                outputErrors: data.ifi_oerrors,
+                                isLoopback: (flags & IFF_LOOPBACK) != 0,
+                                isUp: (flags & IFF_UP) != 0
+                            )
+                        )
+                    }
+                }
+                offset += messageLength
+            }
+        }
+
+        return interfaces
+    }
+
+    /// The interface name lives in the `sockaddr_dl` that immediately follows
+    /// the `if_msghdr2` when `RTA_IFP` is set.
+    private func interfaceName(base: UnsafeRawPointer, headerOffset: Int, limit: Int) -> String {
+        let addressOffset = headerOffset + MemoryLayout<if_msghdr2>.size
+        guard addressOffset + MemoryLayout<sockaddr_dl>.size <= limit else { return "" }
+
+        let link = base.advanced(by: addressOffset).assumingMemoryBound(to: sockaddr_dl.self)
+        guard Int32(link.pointee.sdl_family) == AF_LINK else { return "" }
+
+        let nameLength = Int(link.pointee.sdl_nlen)
+        guard nameLength > 0, nameLength <= 32 else { return "" }
+
+        var bytes = [CChar](repeating: 0, count: 33)
+        withUnsafeBytes(of: link.pointee.sdl_data) { data in
+            for index in 0..<min(nameLength, data.count) {
+                bytes[index] = CChar(bitPattern: data[index])
+            }
+        }
+        return String(cString: bytes)
+    }
+}

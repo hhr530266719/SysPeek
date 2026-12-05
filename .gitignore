@@ -1,0 +1,19 @@
+# SwiftPM build output
+.build/
+.swiftpm/
+
+# Built artifacts
+dist/
+*.dSYM/
+*.app
+
+# macOS
+.DS_Store
+
+# Xcode user state (in case the package is opened in Xcode)
+xcuserdata/
+*.xcuserstate
+
+# Python
+__pycache__/
+*.pyc
