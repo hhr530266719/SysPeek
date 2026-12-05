@@ -33,6 +33,6 @@ jobs:
         run: |
           # Surface failing lines as annotations: they are readable through the
           # public check-runs API without downloading the job log.
-          grep -E "error:|failed|XCTAssert|Fatal error|Exited with" test.log | head -20 | while IFS= read -r line; do
+          grep -E "error:|failed|XCTAssert|Fatal error|Exited with|Test Case" test.log | tail -40 | while IFS= read -r line; do
             echo "::error::$line"
           done
