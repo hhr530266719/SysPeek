@@ -1,0 +1,45 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          swift --version
+          xcodebuild -version
+
+      - name: Build universal app bundle + CLI
+        run: ./scripts/build-app.sh --universal
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          STAGE="SysPeek-${GITHUB_REF_NAME}"
+          mkdir -p "artifacts/${STAGE}"
+          cp -R dist/SysPeek.app "artifacts/${STAGE}/SysPeek.app"
+          cp dist/syspeek "artifacts/${STAGE}/syspeek"
+          ditto -c -k --sequesterRsrc --keepParent "artifacts/${STAGE}" \
+            "artifacts/${STAGE}-macos-universal.zip"
+          (cd artifacts && shasum -a 256 "${STAGE}-macos-universal.zip" > SHA256SUMS)
+          ls -la artifacts
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            "artifacts/SysPeek-${GITHUB_REF_NAME}-macos-universal.zip" \
+            "artifacts/SHA256SUMS" \
+            --title "SysPeek ${GITHUB_REF_NAME}" \
+            --notes-file .github/release-notes.md
