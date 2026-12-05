@@ -20,7 +20,16 @@ jobs:
           xcodebuild -version
 
       - name: Build universal app bundle + CLI
-        run: ./scripts/build-app.sh --universal
+        run: |
+          set -o pipefail
+          ./scripts/build-app.sh --universal 2>&1 | tee build.log
+
+      - name: Report build failure
+        if: failure()
+        run: |
+          grep -E "error|failed|!!|fatal|unsupported" build.log | tail -25 | while IFS= read -r line; do
+            echo "::error::$line"
+          done
 
       - name: Package
         run: |
