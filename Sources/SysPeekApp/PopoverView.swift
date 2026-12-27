@@ -33,19 +33,31 @@ struct MetricBar: View {
     }
 
     var body: some View {
-        GeometryReader { geometry in
-            ZStack(alignment: .leading) {
-                Capsule().fill(Color.primary.opacity(0.12))
-                Capsule()
-                    .fill(tint ?? Self.color(for: value))
-                    .frame(width: max(0, min(1, value)) * geometry.size.width)
-            }
+        // A single Canvas draws both capsules without a GeometryReader and two
+        // extra SwiftUI layout nodes. The popover refreshes once a second, and
+        // the repeated layout passes were the largest cost when it was open.
+        Canvas { context, size in
+            let radius = size.height / 2
+            let track = Path(
+                roundedRect: CGRect(origin: .zero, size: size),
+                cornerRadius: radius
+            )
+            context.fill(track, with: .color(Color.primary.opacity(0.12)))
+
+            let fraction = clamp01(value)
+            guard fraction > 0 else { return }
+            let fillWidth = size.width * fraction
+            let fill = Path(
+                roundedRect: CGRect(x: 0, y: 0, width: max(fillWidth, 1), height: size.height),
+                cornerRadius: min(radius, fillWidth / 2)
+            )
+            context.fill(fill, with: .color(tint ?? Self.color(for: value)))
         }
         .frame(height: height)
     }
 }
 
-/// Allocation-free line chart drawn with a single `Path`.
+/// Line chart drawn by a single `Canvas` — no subviews, no `GeometryReader`.
 struct Sparkline: View {
     let values: [Double]
     var tint: Color = .accentColor
@@ -54,22 +66,25 @@ struct Sparkline: View {
     var normalized = false
 
     var body: some View {
-        GeometryReader { geometry in
+        Canvas { context, size in
+            guard values.count > 1 else { return }
             let peak = max(values.max() ?? 0, normalized ? 1 : 0.000_001)
-            Path { path in
-                guard values.count > 1 else { return }
-                for (index, value) in values.enumerated() {
-                    let x = geometry.size.width * CGFloat(index) / CGFloat(values.count - 1)
-                    let ratio = min(1, max(0, normalized ? value : value / peak))
-                    let y = geometry.size.height * (1 - CGFloat(ratio)) * 0.9 + 1
-                    if index == 0 {
-                        path.move(to: CGPoint(x: x, y: y))
-                    } else {
-                        path.addLine(to: CGPoint(x: x, y: y))
-                    }
+            var path = Path()
+            for (index, value) in values.enumerated() {
+                let x = size.width * CGFloat(index) / CGFloat(values.count - 1)
+                let ratio = min(1, max(0, normalized ? value : value / peak))
+                let y = size.height * (1 - CGFloat(ratio)) * 0.9 + 1
+                if index == 0 {
+                    path.move(to: CGPoint(x: x, y: y))
+                } else {
+                    path.addLine(to: CGPoint(x: x, y: y))
                 }
             }
-            .stroke(tint.opacity(0.9), style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round))
+            context.stroke(
+                path,
+                with: .color(tint.opacity(0.9)),
+                style: StrokeStyle(lineWidth: 1.3, lineCap: .round, lineJoin: .round)
+            )
         }
     }
 }
@@ -80,11 +95,13 @@ struct Caption: View {
     var tint: Color = .secondary
 
     var body: some View {
-        HStack(spacing: 3) {
-            Text(label).foregroundStyle(.tertiary)
-            Text(value).foregroundStyle(tint).monospacedDigit()
-        }
-        .font(.system(size: 10))
+        // Concatenated Text renders as one run instead of an HStack of two
+        // separate text views, which keeps the popover's layout tree small.
+        // The font is applied to the result so both halves share it.
+        (Text(label).foregroundStyle(.tertiary)
+            + Text(" ")
+            + Text(value).foregroundStyle(tint).monospacedDigit())
+            .font(.system(size: 10))
     }
 }
 
@@ -126,8 +143,6 @@ struct PopoverView: View {
         }
         .padding(12)
         .frame(width: 380)
-        .onAppear { model.setExpanded(true) }
-        .onDisappear { model.setExpanded(false) }
     }
 
     // MARK: Header
@@ -512,19 +527,31 @@ struct CoreBar: View {
 
     var body: some View {
         VStack(spacing: 1) {
-            ZStack(alignment: .bottom) {
-                RoundedRectangle(cornerRadius: 1)
-                    .fill(Color.primary.opacity(0.1))
-                    .frame(width: width, height: height)
-                RoundedRectangle(cornerRadius: 1)
-                    .fill(CoreGrid.hue(for: coreClass).opacity(0.35 + 0.65 * min(1, usage)))
-                    .frame(width: width, height: max(1, height * min(1, usage)))
+            // One Canvas replaces the ZStack of three rounded rectangles.
+            Canvas { context, size in
+                let rect = CGRect(origin: .zero, size: size)
+                let track = Path(roundedRect: rect, cornerRadius: 1)
+                context.fill(track, with: .color(Color.primary.opacity(0.1)))
+
+                let fraction = clamp01(usage)
+                let fillHeight = max(1, size.height * fraction)
+                let fillRect = CGRect(
+                    x: 0, y: size.height - fillHeight, width: size.width, height: fillHeight
+                )
+                let fill = Path(
+                    roundedRect: fillRect, cornerRadius: min(1, fillHeight / 2)
+                )
+                context.fill(
+                    fill,
+                    with: .color(CoreGrid.hue(for: coreClass).opacity(0.35 + 0.65 * fraction))
+                )
                 // A saturated core still needs to shout, whichever cluster it
                 // belongs to.
-                RoundedRectangle(cornerRadius: 1)
-                    .stroke(Color.red.opacity(usage >= 0.85 ? 0.9 : 0), lineWidth: 1)
-                    .frame(width: width, height: height)
+                if usage >= 0.85 {
+                    context.stroke(track, with: .color(Color.red.opacity(0.9)), lineWidth: 1)
+                }
             }
+            .frame(width: width, height: height)
             Text(label)
                 .font(.system(size: 7))
                 .foregroundStyle(.tertiary)

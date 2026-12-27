@@ -3,16 +3,40 @@ import Combine
 import Foundation
 import SysPeekCore
 
-/// Bridges the sampling engine into SwiftUI.
+/// Bridges the sampling engine into SwiftUI and the menu bar.
 ///
 /// The engine does all its work on its own utility queue and calls back there;
 /// this object only hops to the main actor to publish, so the UI never blocks
 /// the sampler and the sampler never blocks the UI.
+///
+/// Two display modes keep the app cheap:
+///
+/// * **Collapsed** (popover closed): only the menu bar text matters. The engine
+///   runs in `minimal` scope at a slow cadence, and the status item is only
+///   touched when the rendered text actually changes. On macOS 27 a single
+///   `NSStatusItem` title update costs on the order of 10 ms of CPU (it goes
+///   through MenuBarAgent), so skipping redundant updates matters far more than
+///   the sampling itself.
+/// * **Expanded** (popover open): full snapshots are published as one combined
+///   `render` value, so a tick produces a single SwiftUI invalidation instead
+///   of three.
 @MainActor
 final class MonitorModel: ObservableObject {
-    @Published private(set) var snapshot = Snapshot()
-    @Published private(set) var history = MonitorEngine.History()
-    @Published private(set) var statistics = MonitorEngine.Statistics()
+    struct RenderState {
+        var snapshot = Snapshot()
+        var history = MonitorEngine.History()
+        var statistics = MonitorEngine.Statistics()
+    }
+
+    /// Everything the popover draws, in one published value.
+    @Published private(set) var render = RenderState()
+
+    var snapshot: Snapshot { render.snapshot }
+    var history: MonitorEngine.History { render.history }
+    var statistics: MonitorEngine.Statistics { render.statistics }
+
+    /// Invoked on the main actor whenever the status item text should change.
+    var onMenuBarTitleChange: ((String) -> Void)?
 
     @Published var sort: ProcessSort = .cpu {
         didSet {
@@ -23,7 +47,7 @@ final class MonitorModel: ObservableObject {
 
     @Published var interval: Double = 1.0 {
         didSet {
-            guard interval != oldValue else { return }
+            guard interval != oldValue, isExpanded else { return }
             engine.updateInterval(interval, leeway: min(0.25, interval / 4))
         }
     }
@@ -38,13 +62,23 @@ final class MonitorModel: ObservableObject {
     /// True while the popover is on screen.
     private(set) var isExpanded = false
 
+    /// While the popover is closed only CPU and memory are sampled, and there
+    /// is no reason to wake up every second for two Mach calls.
+    static let collapsedInterval: TimeInterval = 3.0
+    static let collapsedLeeway: TimeInterval = 0.25
+    /// Even with the popover open, the menu bar text is refreshed at most this
+    /// often (each update costs an XPC round-trip to the menu bar host).
+    private static let expandedTitleInterval: TimeInterval = 3.0
+
     let engine: MonitorEngine
     private var cancellables = Set<AnyCancellable>()
+    private var lastTitle = ""
+    private var lastTitleUpdate = Date.distantPast
 
     init() {
         var configuration = MonitorEngine.Configuration()
-        configuration.interval = 1.0
-        configuration.leeway = 0.15
+        configuration.interval = Self.collapsedInterval
+        configuration.leeway = Self.collapsedLeeway
         // Start collapsed: a closed menu bar only needs the two Mach calls that
         // produce the title.
         configuration.scope = Self.scope(expanded: false)
@@ -52,10 +86,9 @@ final class MonitorModel: ObservableObject {
 
         engine = MonitorEngine(configuration: configuration)
 
-        engine.onUpdate = { [weak self] _ in
+        engine.onUpdate = { [weak self] snapshot in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.refresh()
+                self?.apply(snapshot)
             }
         }
 
@@ -67,7 +100,9 @@ final class MonitorModel: ObservableObject {
 
     var systemInfo: SystemInfo { snapshot.system }
 
-    var menuBarTitle: String {
+    var menuBarTitle: String { Self.title(for: snapshot) }
+
+    static func title(for snapshot: Snapshot) -> String {
         let cpu = Int((snapshot.cpu.usage * 100).rounded())
         let memory = Int((snapshot.memory.usedFraction * 100).rounded())
         return "\(cpu)% \(memory)%"
@@ -78,15 +113,39 @@ final class MonitorModel: ObservableObject {
         // then let the user see something immediately rather than after a tick.
         engine.prime()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
-            self?.engine.sampleNow()
+            self?.engine.sampleNowAsync()
         }
         engine.start()
     }
 
+    /// Receives every published snapshot on the main actor.
+    private func apply(_ snapshot: Snapshot) {
+        let now = Date()
+        let title = Self.title(for: snapshot)
+        if title != lastTitle,
+           !isExpanded || now.timeIntervalSince(lastTitleUpdate) >= Self.expandedTitleInterval {
+            lastTitle = title
+            lastTitleUpdate = now
+            onMenuBarTitleChange?(title)
+        }
+
+        // While collapsed, nothing on screen depends on the detailed snapshot:
+        // skip the history/statistics copies and the SwiftUI invalidation.
+        guard isExpanded else { return }
+
+        var state = RenderState()
+        state.snapshot = snapshot
+        state.history = engine.history
+        state.statistics = engine.statistics
+        render = state
+    }
+
     func refresh() {
-        snapshot = engine.latest
-        history = engine.history
-        statistics = engine.statistics
+        var state = RenderState()
+        state.snapshot = engine.latest
+        state.history = engine.history
+        state.statistics = engine.statistics
+        render = state
     }
 
     /// The popover opening is the signal to start sampling everything; while it
@@ -97,8 +156,16 @@ final class MonitorModel: ObservableObject {
 
         let scope = Self.scope(expanded: expanded)
         engine.updateScope { current in current = scope }
-        engine.updateInterval(expanded ? interval : max(3.0, interval))
-        refresh()
+        if expanded {
+            engine.updateInterval(interval, leeway: min(0.25, interval / 4))
+            // One synchronous pass (a few milliseconds) so the first paint has
+            // every section and the popover can be sized to fit before it is
+            // shown, instead of resizing on every tick afterwards.
+            _ = engine.sampleNow()
+            refresh()
+        } else {
+            engine.updateInterval(Self.collapsedInterval, leeway: Self.collapsedLeeway)
+        }
     }
 
     private static func scope(expanded: Bool) -> SamplingScope {

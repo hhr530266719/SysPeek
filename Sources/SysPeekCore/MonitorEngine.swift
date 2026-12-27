@@ -185,6 +185,16 @@ public final class MonitorEngine: @unchecked Sendable {
         queue.sync { performSample(scope: scope, publish: true) }
     }
 
+    /// Queues one extra sample without blocking the caller. Handy right after
+    /// `updateScope` when the UI has just expanded and would otherwise wait a
+    /// full interval for the newly enabled sections to arrive.
+    public func sampleNowAsync() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            _ = self.performSample(scope: self.scope, publish: true)
+        }
+    }
+
     public func start() {
         queue.async { [weak self] in
             guard let self, !self.running else { return }
