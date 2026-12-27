@@ -1,9 +1,8 @@
 import AppKit
-import Combine
 import Foundation
 import SysPeekCore
 
-/// Bridges the sampling engine into SwiftUI and the menu bar.
+/// Bridges the sampling engine into the menu bar and popover.
 ///
 /// The engine does all its work on its own utility queue and calls back there;
 /// this object only hops to the main actor to publish, so the UI never blocks
@@ -18,18 +17,17 @@ import SysPeekCore
 ///   through MenuBarAgent), so skipping redundant updates matters far more than
 ///   the sampling itself.
 /// * **Expanded** (popover open): full snapshots are published as one combined
-///   `render` value, so a tick produces a single SwiftUI invalidation instead
-///   of three.
+///   `render` value, so a tick produces a single redraw instead of several.
 @MainActor
-final class MonitorModel: ObservableObject {
+final class MonitorModel {
     struct RenderState {
         var snapshot = Snapshot()
         var history = MonitorEngine.History()
         var statistics = MonitorEngine.Statistics()
     }
 
-    /// Everything the popover draws, in one published value.
-    @Published private(set) var render = RenderState()
+    /// Everything the popover draws, in one value.
+    private(set) var render = RenderState()
 
     var snapshot: Snapshot { render.snapshot }
     var history: MonitorEngine.History { render.history }
@@ -37,25 +35,30 @@ final class MonitorModel: ObservableObject {
 
     /// Invoked on the main actor whenever the status item text should change.
     var onMenuBarTitleChange: ((String) -> Void)?
+    /// Invoked on the main actor whenever a new full render state is published
+    /// while the popover is open.
+    var onRenderChange: ((RenderState) -> Void)?
 
-    @Published var sort: ProcessSort = .cpu {
+    var sort: ProcessSort = .cpu {
         didSet {
             guard sort != oldValue else { return }
             engine.updateScope { $0.processSort = self.sort }
+            engine.sampleNowAsync()
         }
     }
 
-    @Published var interval: Double = 1.0 {
+    var interval: Double = 1.0 {
         didSet {
             guard interval != oldValue, isExpanded else { return }
             engine.updateInterval(interval, leeway: min(0.25, interval / 4))
         }
     }
 
-    @Published var topCount: Int = 8 {
+    var topCount: Int = 8 {
         didSet {
             guard topCount != oldValue else { return }
             engine.updateScope { $0.topProcessCount = self.topCount }
+            engine.sampleNowAsync()
         }
     }
 
@@ -71,7 +74,6 @@ final class MonitorModel: ObservableObject {
     private static let expandedTitleInterval: TimeInterval = 3.0
 
     let engine: MonitorEngine
-    private var cancellables = Set<AnyCancellable>()
     private var lastTitle = ""
     private var lastTitleUpdate = Date.distantPast
 
@@ -130,7 +132,7 @@ final class MonitorModel: ObservableObject {
         }
 
         // While collapsed, nothing on screen depends on the detailed snapshot:
-        // skip the history/statistics copies and the SwiftUI invalidation.
+        // skip the history/statistics copies and the view update.
         guard isExpanded else { return }
 
         var state = RenderState()
@@ -138,6 +140,7 @@ final class MonitorModel: ObservableObject {
         state.history = engine.history
         state.statistics = engine.statistics
         render = state
+        onRenderChange?(state)
     }
 
     func refresh() {
@@ -146,6 +149,7 @@ final class MonitorModel: ObservableObject {
         state.history = engine.history
         state.statistics = engine.statistics
         render = state
+        onRenderChange?(state)
     }
 
     /// The popover opening is the signal to start sampling everything; while it
@@ -159,8 +163,8 @@ final class MonitorModel: ObservableObject {
         if expanded {
             engine.updateInterval(interval, leeway: min(0.25, interval / 4))
             // One synchronous pass (a few milliseconds) so the first paint has
-            // every section and the popover can be sized to fit before it is
-            // shown, instead of resizing on every tick afterwards.
+            // every section and can be sized to fit before it is shown, instead
+            // of resizing on every tick afterwards.
             _ = engine.sampleNow()
             refresh()
         } else {

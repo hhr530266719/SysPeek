@@ -1,12 +1,10 @@
 import AppKit
-import SwiftUI
 
 /// Menu bar entry point.
 ///
-/// The status item is managed directly with AppKit instead of SwiftUI's
-/// `MenuBarExtra`. The label then lives in a plain `NSStatusItem` button that is
-/// only touched when its text changes, and the popover's SwiftUI tree is driven
-/// by `MonitorModel` without the `App` scene re-evaluating on every tick.
+/// The status item and popover are managed directly with AppKit. The popover
+/// content is a single custom-drawn `NSView`, so the app does not link or
+/// initialize SwiftUI at all.
 @main
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -33,18 +31,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// Borderless non-activating panel used instead of `NSPopover`.
+///
+/// `NSPopover`'s vibrancy/backdrop window pulls in tens of megabytes of
+/// IOSurface and window-server graphics buffers. A plain transparent panel
+/// with a shadow has one backing store, and the rounded background is drawn by
+/// `PopoverView` itself.
 @MainActor
-final class StatusBarController: NSObject, NSPopoverDelegate {
+final class PopoverPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+@MainActor
+final class StatusBarController: NSObject {
     private let model: MonitorModel
     private let statusItem: NSStatusItem
-    /// Created on demand and torn down again when the popover closes. SwiftUI's
-    /// AttributeGraph, display lists and the popover's CoreAnimation/IOSurface
-    /// backing store add ~80 MB while the panel is open; keeping the hosting
-    /// controller alive after the first open left ~50 MB resident instead of
-    /// the ~22 MB fresh-launch baseline.
-    private var popover: NSPopover?
-    private var hosting: NSHostingController<PopoverView>?
+    private var panel: PopoverPanel?
+    private var hosting: PopoverViewController?
     private var lastClose = Date.distantPast
+    private var eventMonitor: Any?
+    private var keyMonitor: Any?
+    private var resignObserver: NSObjectProtocol?
     private let titleFont = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
 
     override init() {
@@ -74,60 +82,137 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     @objc private func togglePopover(_ sender: Any?) {
-        if let popover, popover.isShown {
-            popover.performClose(sender)
+        if let panel, panel.isVisible {
+            closePopover()
             return
         }
-        // Clicking the status item while the transient popover is open makes
-        // AppKit close the popover on mouse-down; by the time the action fires
-        // it already reads as closed. Don't immediately reopen in that case.
+        // Clicking the status item while the panel is open makes it resign
+        // key/visibility on mouse-down; by the time the action fires it already
+        // reads as closed. Don't immediately reopen in that case.
         if Date().timeIntervalSince(lastClose) < 0.25 { return }
         guard let button = statusItem.button else { return }
 
-        let hosting = NSHostingController(rootView: PopoverView(model: model))
-        // Size the popover explicitly when it opens instead of letting
-        // NSHostingController propagate a new preferredContentSize on every
-        // tick. The layout is stable while the popover is visible, and this
-        // keeps AppKit from re-running its window-resize path once a second.
-        hosting.sizingOptions = []
+        let hosting = PopoverViewController(model: model)
+        let content = hosting.content
+        content.onPreferredHeightChange = { [weak self] height in
+            self?.resizePanel(toHeight: height)
+        }
 
-        let popover = NSPopover()
-        popover.contentViewController = hosting
-        popover.behavior = .transient
-        popover.animates = false
-        popover.delegate = self
+        let size = content.preferredSize
+        // Deliberately no `.nonactivatingPanel`: on macOS 27 that style makes a
+        // live-updating panel fall onto a separate GPU composition path that
+        // adds ~50 MB of IOSurface/graphics buffers. A normal borderless panel
+        // is key-capable via PopoverPanel and stays at ~26 MB while open.
+        let panel = PopoverPanel(
+            contentRect: NSRect(origin: .zero, size: size),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.isMovable = false
+        panel.isMovableByWindowBackground = false
+        panel.isFloatingPanel = true
+        panel.level = .popUpMenu
+        // Do not set hidesOnDeactivate = false: on macOS 27 that makes a
+        // borderless panel switch to a GPU-backed composition path (+50 MB of
+        // IOSurface/owned graphics buffers). The panel still closes via the
+        // didResignActive observer below, and the default hide-on-deactivate
+        // is consistent with that.
+        panel.animationBehavior = .none
+        panel.collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
+        panel.contentViewController = hosting
 
-        // Publish these before showing: the delegate callbacks and any layout
-        // pass during the first frame read them.
         self.hosting = hosting
-        self.popover = popover
+        self.panel = panel
 
         // Switch the engine to full sampling and publish one pass before the
-        // popover appears, then fit the content once. Later ticks keep the same
-        // structure, so there is no need to resize on every update.
+        // panel appears, then size it once to the measured content height.
         model.setExpanded(true)
-        let fit = hosting.sizeThatFits(in: NSSize(width: 380, height: CGFloat.greatestFiniteMagnitude))
-        popover.contentSize = NSSize(width: 380, height: ceil(fit.height))
+        let finalSize = content.preferredSize
+        panel.setContentSize(finalSize)
+        positionPanel(panel, size: finalSize)
+
         NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        panel.makeKeyAndOrderFront(nil)
+        installMonitors()
     }
 
-    func popoverDidShow(_ notification: Notification) {
-        model.setExpanded(true)
+    private func positionPanel(_ panel: NSPanel, size: NSSize? = nil) {
+        let width = size?.width ?? panel.frame.width
+        let height = size?.height ?? panel.frame.height
+        guard let button = statusItem.button,
+              let buttonWindow = button.window,
+              let screen = buttonWindow.screen ?? NSScreen.main
+        else { return }
+        let buttonRect = buttonWindow.convertToScreen(button.convert(button.bounds, to: nil))
+        let visible = screen.visibleFrame
+        var x = buttonRect.midX - width / 2
+        x = min(max(x, visible.minX + 8), visible.maxX - width - 8)
+        let y = buttonRect.minY - height - 6
+        panel.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
     }
 
-    func popoverDidClose(_ notification: Notification) {
+    private func resizePanel(toHeight height: CGFloat) {
+        guard let panel, panel.isVisible else { return }
+        let size = NSSize(width: PopoverView.preferredWidth, height: ceil(height))
+        if abs(panel.frame.height - size.height) > 0.5 || abs(panel.frame.width - size.width) > 0.5 {
+            panel.setContentSize(size)
+            positionPanel(panel, size: size)
+        }
+    }
+
+    private func installMonitors() {
+        removeMonitors()
+        eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            self?.closePopover()
+        }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == 53 {
+                self?.closePopover()
+                return nil
+            }
+            return event
+        }
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.closePopover()
+        }
+    }
+
+    private func removeMonitors() {
+        if let eventMonitor {
+            NSEvent.removeMonitor(eventMonitor)
+            self.eventMonitor = nil
+        }
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+        if let resignObserver {
+            NotificationCenter.default.removeObserver(resignObserver)
+            self.resignObserver = nil
+        }
+    }
+
+    private func closePopover() {
+        guard let panel, panel.isVisible else { return }
         lastClose = Date()
+        panel.orderOut(nil)
         model.setExpanded(false)
+        removeMonitors()
 
-        // Don't tear the popover down from inside its own delegate callback;
-        // do it on the next run-loop turn so AppKit is done with the window.
-        let closing = notification.object as? NSPopover ?? popover
+        let closing = panel
         DispatchQueue.main.async { [weak self] in
-            guard let self, self.popover === closing else { return }
-            self.popover?.delegate = nil
-            self.popover?.contentViewController = nil
-            self.popover = nil
+            guard let self, self.panel === closing else { return }
+            self.hosting?.content.onPreferredHeightChange = nil
+            closing.contentViewController = nil
+            self.panel = nil
             self.hosting = nil
         }
     }
