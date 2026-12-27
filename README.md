@@ -45,8 +45,9 @@ SysPeek/
 │   │   └── Format.swift            字节/速率/时长/进度条/ANSI
 │   ├── SysPeekCLI/main.swift      命令行
 │   └── SysPeekApp/                菜单栏 App（AppKit NSStatusItem + 自绘 Popover 面板，无 SwiftUI）
+├── Assets/                     AppIcon.png（1024 源图）+ AppIcon.icns（打包用）
 ├── Tests/SysPeekCoreTests/     25 项单元 + 集成测试
-└── scripts/build-app.sh        构建并打包 .app
+└── scripts/build-app.sh        构建并打包 .app（自动带上 AppIcon）
 ```
 
 ---

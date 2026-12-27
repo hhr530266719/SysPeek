@@ -23,6 +23,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Finder / LaunchServices picks up CFBundleIconFile from the bundle.
+        // Don't eagerly load the 1024 px icon into NSApplication: that alone
+        // adds ~8 MB to the fresh-launch footprint for an LSUIElement app.
         statusBar = StatusBarController()
     }
 

@@ -65,6 +65,11 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/bin"
 cp "$APP_BINARY" "$APP/Contents/MacOS/SysPeekApp"
 cp "$CLI_BINARY" "$APP/Contents/Resources/bin/syspeek"
 
+ICON="$ROOT/Assets/AppIcon.icns"
+if [ -f "$ICON" ]; then
+    cp "$ICON" "$APP/Contents/Resources/AppIcon.icns"
+fi
+
 # Replace the CLI copy instead of overwriting it in place. The kernel caches
 # code-signing state per vnode, so `cp` on top of an existing signed binary can
 # leave a stale signature behind and the next launch dies with
@@ -85,6 +90,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <string>$BUNDLE_ID</string>
     <key>CFBundleExecutable</key>
     <string>SysPeekApp</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
