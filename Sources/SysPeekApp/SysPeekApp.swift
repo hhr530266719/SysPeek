@@ -37,16 +37,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 final class StatusBarController: NSObject, NSPopoverDelegate {
     private let model: MonitorModel
     private let statusItem: NSStatusItem
-    private let popover: NSPopover
-    private let hosting: NSHostingController<PopoverView>
+    /// Created on demand and torn down again when the popover closes. SwiftUI's
+    /// AttributeGraph, display lists and the popover's CoreAnimation/IOSurface
+    /// backing store add ~80 MB while the panel is open; keeping the hosting
+    /// controller alive after the first open left ~50 MB resident instead of
+    /// the ~22 MB fresh-launch baseline.
+    private var popover: NSPopover?
+    private var hosting: NSHostingController<PopoverView>?
     private var lastClose = Date.distantPast
     private let titleFont = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
 
     override init() {
         model = MonitorModel()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        popover = NSPopover()
-        hosting = NSHostingController(rootView: PopoverView(model: model))
         super.init()
 
         if let button = statusItem.button {
@@ -56,16 +59,6 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             button.action = #selector(togglePopover(_:))
             button.setAccessibilityLabel("SysPeek")
         }
-
-        popover.contentViewController = hosting
-        popover.behavior = .transient
-        popover.animates = false
-        popover.delegate = self
-        // Size the popover explicitly when it opens instead of letting
-        // NSHostingController propagate a new preferredContentSize on every
-        // tick. The layout is stable while the popover is visible, and this
-        // keeps AppKit from re-running its window-resize path once a second.
-        hosting.sizingOptions = []
 
         model.onMenuBarTitleChange = { [weak self] title in
             self?.applyTitle(title)
@@ -81,7 +74,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     }
 
     @objc private func togglePopover(_ sender: Any?) {
-        if popover.isShown {
+        if let popover, popover.isShown {
             popover.performClose(sender)
             return
         }
@@ -90,6 +83,25 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         // it already reads as closed. Don't immediately reopen in that case.
         if Date().timeIntervalSince(lastClose) < 0.25 { return }
         guard let button = statusItem.button else { return }
+
+        let hosting = NSHostingController(rootView: PopoverView(model: model))
+        // Size the popover explicitly when it opens instead of letting
+        // NSHostingController propagate a new preferredContentSize on every
+        // tick. The layout is stable while the popover is visible, and this
+        // keeps AppKit from re-running its window-resize path once a second.
+        hosting.sizingOptions = []
+
+        let popover = NSPopover()
+        popover.contentViewController = hosting
+        popover.behavior = .transient
+        popover.animates = false
+        popover.delegate = self
+
+        // Publish these before showing: the delegate callbacks and any layout
+        // pass during the first frame read them.
+        self.hosting = hosting
+        self.popover = popover
+
         // Switch the engine to full sampling and publish one pass before the
         // popover appears, then fit the content once. Later ticks keep the same
         // structure, so there is no need to resize on every update.
@@ -107,5 +119,16 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         lastClose = Date()
         model.setExpanded(false)
+
+        // Don't tear the popover down from inside its own delegate callback;
+        // do it on the next run-loop turn so AppKit is done with the window.
+        let closing = notification.object as? NSPopover ?? popover
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.popover === closing else { return }
+            self.popover?.delegate = nil
+            self.popover?.contentViewController = nil
+            self.popover = nil
+            self.hosting = nil
+        }
     }
 }
