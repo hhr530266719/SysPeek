@@ -261,6 +261,11 @@ struct PopoverView: View {
                                 : "空闲"),
                         tint: snapshot.media.isHardwareDecoding ? .green : .secondary
                     )
+                    .help(
+                        snapshot.media.decoderReporting
+                            ? "IOReport 解码器流量：空闲时为 0，硬解时为数 GB/s"
+                            : "此机型（M5）的 IOReport 不产出 AVD 解码器计数器；“不可读”不代表空闲，可看独立进程 VTDecoderXPCService 是否在耗 CPU"
+                    )
                 }
             }
         }
@@ -301,6 +306,18 @@ struct PopoverView: View {
         Double(snapshot.battery.percentage) / 100
     }
 
+    /// Mirrors the CLI wording: `isPluggedIn` alone does not mean charging.
+    /// A 45 W adapter under heavy load can leave the battery discharging even
+    /// while AC is attached, which used to be labelled "充电" next to a
+    /// negative wattage.
+    private var batteryStateLabel: String {
+        let battery = snapshot.battery
+        if battery.isCharging { return "充电" }
+        if battery.isFullyCharged { return "已充满" }
+        if battery.isPluggedIn { return "已接通电源" }
+        return "放电"
+    }
+
     private var powerSection: some View {
         VStack(alignment: .leading, spacing: 5) {
             if snapshot.battery.isPresent {
@@ -316,7 +333,7 @@ struct PopoverView: View {
                         .frame(width: 40, alignment: .trailing)
                     Spacer()
                     Caption(
-                        label: snapshot.battery.isPluggedIn ? "充电" : "放电",
+                        label: batteryStateLabel,
                         value: String(format: "%+.1f W", snapshot.battery.watts)
                     )
                     Caption(label: "剩余", value: Format.minutes(snapshot.battery.minutesRemaining))

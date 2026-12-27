@@ -436,7 +436,7 @@ public struct Snapshot: Codable, Sendable {
 /// This is the main power knob: a closed menu bar popover only needs aggregate
 /// CPU and memory, which costs two Mach calls, while a full process table costs
 /// one `rusage` syscall per running process.
-public struct SamplingScope: Sendable {
+public struct SamplingScope: Sendable, Equatable {
     public var processes: Bool = true
     /// Extra per-process syscalls (`proc_pidinfo` for thread counts).
     public var processDetails: Bool = true

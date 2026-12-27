@@ -133,11 +133,19 @@ public final class MonitorEngine: @unchecked Sendable {
     }
 
     /// Mutates the sampling scope. Takes effect on the next tick.
+    ///
+    /// A real change resets the sampling statistics: the collapsed state runs
+    /// two Mach calls (~0.05 ms) and the expanded state reads every process
+    /// (~6-10 ms), so averaging across both makes the footer's "采样开销"
+    /// meaningless (and under-reports the open popover by an order of magnitude).
     public func updateScope(_ mutate: (inout SamplingScope) -> Void) {
         lock.withLock {
             var scope = lockScope
             mutate(&scope)
+            guard scope != lockScope else { return }
             lockScope = scope
+            durationAccumulator = 0
+            lockStatistics = Statistics()
         }
     }
 
@@ -235,11 +243,11 @@ public final class MonitorEngine: @unchecked Sendable {
             diskReadHistory.removeAll()
             diskWriteHistory.removeAll()
             gpuHistory.removeAll()
-            durationAccumulator = 0
         }
         lock.withLock {
             lockHistory = History()
             lockStatistics = Statistics()
+            durationAccumulator = 0
         }
     }
 
