@@ -57,7 +57,9 @@ final class StatusBarController: NSObject {
     private var keyMonitor: Any?
     // 11 pt instead of the 13 pt system size trims the status item width by
     // another ~15% while staying legible for monospaced digits.
-    private let titleFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+    // Two stacked 9 pt lines fit in the 22 pt status item while making the
+    // whole item ~129 pt wide instead of ~220 pt.
+    private let titleFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular)
 
     override init() {
         model = MonitorModel()
@@ -66,11 +68,11 @@ final class StatusBarController: NSObject {
 
         if let button = statusItem.button {
             button.image = NSImage(systemSymbolName: "speedometer", accessibilityDescription: "SysPeek")
-            button.imagePosition = .imageLeading
+            button.imagePosition = .imageOnly
             button.target = self
             button.action = #selector(togglePopover(_:))
             button.setAccessibilityLabel("SysPeek")
-            button.toolTip = "CPU / 内存 · 网络 ↓下行 ↑上行 · 磁盘 R读 W写"
+            button.toolTip = "第一行：CPU/内存 · 网络 ↓下行 ↑上行\n第二行：磁盘 R读 W写"
         }
 
         model.onMenuBarTitleChange = { [weak self] title in
@@ -80,10 +82,52 @@ final class StatusBarController: NSObject {
     }
 
     private func applyTitle(_ title: String) {
-        statusItem.button?.attributedTitle = NSAttributedString(
-            string: title,
-            attributes: [.font: titleFont]
-        )
+        let lines = title.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        let line1 = lines.first ?? title
+        let line2 = lines.count > 1 ? lines[1] : ""
+        guard let button = statusItem.button else { return }
+        button.image = makeStatusImage(line1: line1, line2: line2)
+        button.imagePosition = .imageOnly
+        button.title = ""
+        button.setAccessibilityValue([line1, line2].filter { !$0.isEmpty }.joined(separator: "  "))
+    }
+
+    /// Draws the compact two-row menu-bar label (plus the speedometer glyph)
+    /// as a template NSImage so it adapts to light/dark menu bars.
+    private func makeStatusImage(line1: String, line2: String) -> NSImage {
+        let textWidth = max(measureStatusText(line1), measureStatusText(line2))
+        let iconWidth: CGFloat = 14
+        let gap: CGFloat = 3
+        let pad: CGFloat = 3
+        let height: CGFloat = 22
+        let width = pad * 2 + iconWidth + gap + textWidth
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: titleFont,
+            .foregroundColor: NSColor.black,
+        ]
+
+        let image = NSImage(size: NSSize(width: width, height: height), flipped: true) { rect in
+            NSColor.clear.setFill()
+            rect.fill()
+            if let base = NSImage(systemSymbolName: "speedometer", accessibilityDescription: nil) {
+                let configuration = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
+                let symbol = base.withSymbolConfiguration(configuration) ?? base
+                let symbolRect = NSRect(x: pad, y: (height - 14) / 2, width: iconWidth, height: 14)
+                symbol.draw(in: symbolRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
+            }
+            let textX = pad + iconWidth + gap
+            NSAttributedString(string: line1, attributes: attributes).draw(at: NSPoint(x: textX, y: 0))
+            if !line2.isEmpty {
+                NSAttributedString(string: line2, attributes: attributes).draw(at: NSPoint(x: textX, y: 11))
+            }
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+
+    private func measureStatusText(_ text: String) -> CGFloat {
+        ceil((text as NSString).size(withAttributes: [.font: titleFont]).width)
     }
 
     @objc private func togglePopover(_ sender: Any?) {
