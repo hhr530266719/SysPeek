@@ -115,9 +115,9 @@ final class MonitorModel {
         let up = compactRate(snapshot.network.sent)
         let read = compactRate(snapshot.disk.readBytesPerSecond)
         let write = compactRate(snapshot.disk.writeBytesPerSecond)
-        // Two rows, rendered into a template image by the status item:
-        // CPU/内存 + network on top, disk on the bottom.
-        return "\(cpu)/\(memory)  ↓\(down) ↑\(up)\nR\(read) W\(write)"
+        // Three parts, rendered into a template image by the status item:
+        // CPU/内存 on the left, network and disk as two centred rows on the right.
+        return "\(cpu)/\(memory)\n↓\(down) ↑\(up)\nR\(read) W\(write)"
     }
 
     /// Menu-bar rate formatter: keeps one decimal below 10 (e.g. 2.2M) but
