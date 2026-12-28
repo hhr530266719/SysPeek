@@ -55,7 +55,9 @@ final class StatusBarController: NSObject {
     private var lastClose = Date.distantPast
     private var eventMonitor: Any?
     private var keyMonitor: Any?
-    private let titleFont = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
+    // 11 pt instead of the 13 pt system size trims the status item width by
+    // another ~15% while staying legible for monospaced digits.
+    private let titleFont = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
 
     override init() {
         model = MonitorModel()
@@ -68,7 +70,7 @@ final class StatusBarController: NSObject {
             button.target = self
             button.action = #selector(togglePopover(_:))
             button.setAccessibilityLabel("SysPeek")
-            button.toolTip = "CPU / 内存 · 网络 ↓下载 ↑上传 · 磁盘 R读 W写"
+            button.toolTip = "CPU / 内存 · 网络 ↓下行 ↑上行 · 磁盘 R读 W写"
         }
 
         model.onMenuBarTitleChange = { [weak self] title in

@@ -111,11 +111,28 @@ final class MonitorModel {
     static func title(for snapshot: Snapshot) -> String {
         let cpu = Int((snapshot.cpu.usage * 100).rounded())
         let memory = Int((snapshot.memory.usedFraction * 100).rounded())
-        let down = Format.shortRate(snapshot.network.received)
-        let up = Format.shortRate(snapshot.network.sent)
-        let read = Format.shortRate(snapshot.disk.readBytesPerSecond)
-        let write = Format.shortRate(snapshot.disk.writeBytesPerSecond)
-        return "\(cpu)% \(memory)%  ↓\(down) ↑\(up)  R\(read) W\(write)"
+        let down = compactRate(snapshot.network.received)
+        let up = compactRate(snapshot.network.sent)
+        let read = compactRate(snapshot.disk.readBytesPerSecond)
+        let write = compactRate(snapshot.disk.writeBytesPerSecond)
+        return "\(cpu)/\(memory)  ↓\(down) ↑\(up)  R\(read) W\(write)"
+    }
+
+    /// Menu-bar rate formatter: keeps one decimal below 10 (e.g. 2.2M) but
+    /// drops it for larger values (77K instead of 77.1K), saving pixels in
+    /// the menu bar while keeping the important digits.
+    private static func compactRate(_ bytesPerSecond: Double) -> String {
+        guard bytesPerSecond >= 1 else { return "0" }
+        let units = ["B", "K", "M", "G", "T"]
+        var scaled = bytesPerSecond
+        var index = 0
+        while scaled >= 1024, index < units.count - 1 {
+            scaled /= 1024
+            index += 1
+        }
+        let rounded = scaled.rounded()
+        let decimals = scaled < 10 && abs(scaled - rounded) >= 0.05 ? 1 : 0
+        return String(format: "%.\(decimals)f%@", scaled, units[index])
     }
     func start() {
         // One throwaway pass so the first visible numbers are rates, not zeros,
