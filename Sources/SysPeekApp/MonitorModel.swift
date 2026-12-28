@@ -70,8 +70,13 @@ final class MonitorModel {
     /// second.
     static let collapsedInterval: TimeInterval = 3.0
     static let collapsedLeeway: TimeInterval = 0.25
+    /// Keep the menu bar live while the popover is open, but don't update the
+    /// status item faster than once a second (each update is a MenuBarAgent
+    /// XPC round-trip, ~10–15 ms on macOS 27).
+    private static let expandedTitleInterval: TimeInterval = 1.0
     let engine: MonitorEngine
     private var lastTitle = ""
+    private var lastTitleUpdate = Date.distantPast
 
     init() {
         var configuration = MonitorEngine.Configuration()
@@ -124,12 +129,15 @@ final class MonitorModel {
 
     /// Receives every published snapshot on the main actor.
     private func apply(_ snapshot: Snapshot) {
+        let now = Date()
         let title = Self.title(for: snapshot)
-        // Each status item update costs an XPC round-trip to the menu bar host
-        // (~10-15 ms on macOS 27). While the popover is open it already shows
-        // CPU/memory, so keep the status title frozen until the popover closes.
-        if !isExpanded, title != lastTitle {
+        // Update the menu bar while the popover is open too, throttled to at
+        // most once a second so a 0.5 s sampling cadence cannot double the
+        // MenuBarAgent XPC traffic.
+        if title != lastTitle,
+           !isExpanded || now.timeIntervalSince(lastTitleUpdate) >= Self.expandedTitleInterval {
             lastTitle = title
+            lastTitleUpdate = now
             onMenuBarTitleChange?(title)
         }
 
@@ -176,6 +184,7 @@ final class MonitorModel {
             let title = Self.title(for: render.snapshot)
             if title != lastTitle {
                 lastTitle = title
+                lastTitleUpdate = Date()
                 onMenuBarTitleChange?(title)
             }
         }
