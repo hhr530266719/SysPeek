@@ -120,9 +120,9 @@ final class MonitorModel {
         return "\(cpu)/\(memory)\n↓\(down) ↑\(up)\nR\(read) W\(write)"
     }
 
-    /// Menu-bar rate formatter: keeps one decimal below 10 (e.g. 2.2M) but
-    /// drops it for larger values (77K instead of 77.1K), saving pixels in
-    /// the menu bar while keeping the important digits.
+    /// Menu-bar rate formatter with at most four characters (e.g. 0, 512B,
+    /// 2.2M, 77K, 999K). The status item reserves a fixed-width field for
+    /// every rate, so the menu bar never jitters between 2 and 3 digits.
     private static func compactRate(_ bytesPerSecond: Double) -> String {
         guard bytesPerSecond >= 1 else { return "0" }
         let units = ["B", "K", "M", "G", "T"]
@@ -132,8 +132,19 @@ final class MonitorModel {
             scaled /= 1024
             index += 1
         }
-        let rounded = scaled.rounded()
-        let decimals = scaled < 10 && abs(scaled - rounded) >= 0.05 ? 1 : 0
+        if index == 0 {
+            if scaled >= 999.5, units.count > 1 {
+                scaled /= 1024
+                index = 1
+            } else {
+                return "\(Int(scaled.rounded()))B"
+            }
+        }
+        if scaled >= 999.5, index < units.count - 1 {
+            scaled /= 1024
+            index += 1
+        }
+        let decimals = scaled < 9.95 ? 1 : 0
         return String(format: "%.\(decimals)f%@", scaled, units[index])
     }
     func start() {

@@ -55,13 +55,7 @@ final class StatusBarController: NSObject {
     private var lastClose = Date.distantPast
     private var eventMonitor: Any?
     private var keyMonitor: Any?
-    // 11 pt instead of the 13 pt system size trims the status item width by
-    // another ~15% while staying legible for monospaced digits.
-    // Left column: CPU/memory slightly larger and vertically centred. Right
-    // column: network and disk as two 9 pt rows, horizontally centred on the
-    // same axis. The whole item is ~132 pt wide.
-    private let statusLeftFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium)
-    private let statusRightFont = NSFont.monospacedDigitSystemFont(ofSize: 9, weight: .regular)
+    private let statusRenderer = StatusItemRenderer()
 
     override init() {
         model = MonitorModel()
@@ -84,74 +78,12 @@ final class StatusBarController: NSObject {
     }
 
     private func applyTitle(_ title: String) {
-        let lines = title.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        let cpuMemory = lines.count > 0 ? lines[0] : ""
-        let network = lines.count > 1 ? lines[1] : ""
-        let disk = lines.count > 2 ? lines[2] : ""
+        let parts = StatusItemRenderer.split(title)
         guard let button = statusItem.button else { return }
-        button.image = makeStatusImage(cpuMemory: cpuMemory, network: network, disk: disk)
+        button.image = statusRenderer.image(cpuMemory: parts.cpuMemory, network: parts.network, disk: parts.disk)
         button.imagePosition = .imageOnly
         button.title = ""
-        button.setAccessibilityValue([cpuMemory, network, disk].filter { !$0.isEmpty }.joined(separator: "  "))
-    }
-
-    /// Draws a compact two-column menu-bar label as a template NSImage:
-    ///
-    ///     speedometer  CPU/MEM    ↓2.2M ↑77K
-    ///                              R3.3M W12K
-    ///
-    /// CPU/memory sits vertically centred on the left; network and disk are
-    /// two horizontally centred rows on the right, so they are symmetric.
-    private func makeStatusImage(cpuMemory: String, network: String, disk: String) -> NSImage {
-        let leftWidth = measureStatusText(cpuMemory, font: statusLeftFont)
-        let networkWidth = measureStatusText(network, font: statusRightFont)
-        let diskWidth = measureStatusText(disk, font: statusRightFont)
-        let rightWidth = max(networkWidth, diskWidth)
-
-        let iconWidth: CGFloat = 14
-        let iconGap: CGFloat = 3
-        let columnGap: CGFloat = 5
-        let pad: CGFloat = 3
-        let height: CGFloat = 22
-        let width = pad + iconWidth + iconGap + leftWidth + columnGap + rightWidth + pad
-        let leftAttributes: [NSAttributedString.Key: Any] = [
-            .font: statusLeftFont,
-            .foregroundColor: NSColor.black,
-        ]
-        let rightAttributes: [NSAttributedString.Key: Any] = [
-            .font: statusRightFont,
-            .foregroundColor: NSColor.black,
-        ]
-
-        let image = NSImage(size: NSSize(width: width, height: height), flipped: true) { rect in
-            NSColor.clear.setFill()
-            rect.fill()
-            if let base = NSImage(systemSymbolName: "speedometer", accessibilityDescription: nil) {
-                let configuration = NSImage.SymbolConfiguration(pointSize: 12, weight: .regular)
-                let symbol = base.withSymbolConfiguration(configuration) ?? base
-                let symbolRect = NSRect(x: pad, y: (height - 14) / 2, width: iconWidth, height: 14)
-                symbol.draw(in: symbolRect, from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
-            }
-
-            let leftX = pad + iconWidth + iconGap
-            NSAttributedString(string: cpuMemory, attributes: leftAttributes)
-                .draw(at: NSPoint(x: leftX, y: 4.5))
-
-            let rightX = leftX + leftWidth + columnGap
-            NSAttributedString(string: network, attributes: rightAttributes)
-                .draw(at: NSPoint(x: rightX + (rightWidth - networkWidth) / 2, y: 0.5))
-            if !disk.isEmpty {
-                NSAttributedString(string: disk, attributes: rightAttributes)
-                    .draw(at: NSPoint(x: rightX + (rightWidth - diskWidth) / 2, y: 11.5))
-            }
-            return true
-        }
-        image.isTemplate = true
-        return image
-    }
-
-    private func measureStatusText(_ text: String, font: NSFont) -> CGFloat {
-        ceil((text as NSString).size(withAttributes: [.font: font]).width)
+        button.setAccessibilityValue([parts.cpuMemory, parts.network, parts.disk].filter { !$0.isEmpty }.joined(separator: "  "))
     }
 
     @objc private func togglePopover(_ sender: Any?) {

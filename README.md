@@ -125,13 +125,15 @@ syspeek -o -j -t 0 > all.json                # 导出全部进程
 | **完整 tick（含温度刷新）** | **~9 ms** | 1 Hz 下约占单核 0.9%，摊薄后 ~0.4% |
 
 菜单栏 App 收起时只采集菜单栏需要的数据（CPU、内存、网络 ↓/↑、磁盘 R/W），间隔 3 秒，
-且只在状态栏文字真的变化时才更新按钮；默认双列对称显示：
+且只在状态栏文字真的变化时才更新按钮；默认双列对称、定宽显示：
 ```
        ↓2.2M ↑77K
-14/72
+14/ 72
        R3.3M W12K
 ```
-（左列 CPU/内存垂直居中，右列上为网络下行/上行、下为磁盘读/写，两行水平居中对齐；模板图标宽度约 132 pt）。
+（左列 CPU/内存垂直居中，右列上为网络下行/上行、下为磁盘读/写；CPU/内存各预留 3 位、
+每个速率预留 4 个等宽字符，读数在一位/两位/三位之间变化时状态栏宽度保持不变；右列用
+9 pt SF Mono，模板图标宽度约 134 pt）。
 在 Apple M5 / macOS 27 上实测：**收起时 ~0.2% 单核**（大部分花在状态栏文字更新本身，
 macOS 27 每次 `NSStatusItem` 标题更新约 10–15 ms，走 MenuBarAgent XPC）；
 面板展开（1 秒刷新、完整采集，菜单栏也持续同步更新，最多每秒一次）时约 **2–3% 单核**，
@@ -154,7 +156,7 @@ macOS 27 每次 `NSStatusItem` 标题更新约 10–15 ms，走 MenuBarAgent XPC
 - **温度读得慢是刻意的，而且要限流。** `IOHIDServiceClientCopyEvent` 是一次约 1 ms 的 IPC 往返，系统会发布 40~60 个温度服务，全读一遍要 52 ms。所以：按 3 秒刷新并缓存（温度是秒级信号），按角色过滤到有意义的几类，并且**每个角色最多轮询 6 个** —— 同一封装内的 die 传感器彼此只差约 1 °C，而 SysPeek 上报的是最大值，把 M5 上全部 24 个都读一遍只会多花 17 ms、结果差不到 1 °C。热压力是廉价的进程内读取，仍然每次都刷新。
 - **`os_unfair_lock` 而非自旋锁。** 竞争时把线程直接交给内核，而不是空转烧核——对一个专门用来观察功耗的工具来说，这一点尤其重要。
 - **定时器带 leeway。** 内核可以把我们的唤醒与其它唤醒合并，而不是为我们单独唤醒 CPU。`MonitorEngine.Configuration.leeway` 就是这个参数。
-- **菜单栏和面板全部用 AppKit，不链接 SwiftUI。** 状态栏只用一个 `NSStatusItem`，标题仅在文字变化时写入，面板打开时最多每 3 秒刷新一次（macOS 27 单次状态栏更新约 10–15 ms，成本高于采样本身）。面板是一个自绘的 `PopoverView`：用量条、迷你曲线、核心柱状图、文字直接画进 `layer`；只有排序/刷新间隔两个 `NSPopUpButton` 和活动监视器/退出两个 `NSButton` 是子视图。面板用按需创建、关闭即释放的 borderless `NSPanel`；应用不再初始化 SwiftUI/Combine，刚启动 15 MB，关闭面板后回到 ~23 MB（SwiftUI 版本关闭后仍保持 ~46–51 MB）。macOS 27 上避免 `nonactivatingPanel` 和 `hidesOnDeactivate = false`，它们会把可见窗口推入额外的 GPU 合成路径，多出 ~50 MB。
+- **菜单栏和面板全部用 AppKit，不链接 SwiftUI。** 状态栏只用一个 `NSStatusItem`，标题仅在文字变化时写入，面板打开时最多每 3 秒刷新一次（macOS 27 单次状态栏更新约 10–15 ms，成本高于采样本身）。面板是一个自绘的 `PopoverView`：用量条、迷你曲线、核心柱状图、文字直接画进 `layer`；只有排序/刷新间隔两个 `NSPopUpButton` 和活动监视器/退出两个 `NSButton` 是子视图。面板用按需创建、关闭即释放的 borderless `NSPanel`；应用不再初始化 SwiftUI/Combine，刚启动 15 MB，关闭面板后回到 ~23 MB（SwiftUI 版本关闭后仍保持 ~46–51 MB）。macOS 27 上避免 `nonactivatingPanel`，它会把可见窗口推入额外的 GPU 合成路径，多出 ~50 MB。
 - **媒体引擎计数器的退避。** M5 上 `PMP / Energy` 只有 `events` 通道、`AVD` 通道订阅成功但永不出现在样本里，而 `IOReportCreateSamples` 即使只订阅 5 个通道也要 ~10 ms/次。确认"既没有可用 `mJ` 能量通道、连续两次 delta 也没有解码通道"后，采样器进入 60 秒休眠，只保留 `available=true, decoderReporting=false`（UI 仍如实显示"不可读"），不再每 2 秒付这 10 ms。M1 上首个 delta 就能看到解码通道（即使空闲也报 0），不会触发退避。
 
 ---
