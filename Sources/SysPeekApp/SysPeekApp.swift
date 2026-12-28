@@ -55,7 +55,6 @@ final class StatusBarController: NSObject {
     private var lastClose = Date.distantPast
     private var eventMonitor: Any?
     private var keyMonitor: Any?
-    private var resignObserver: NSObjectProtocol?
     private let titleFont = NSFont.monospacedDigitSystemFont(ofSize: NSFont.systemFontSize, weight: .regular)
 
     override init() {
@@ -141,6 +140,12 @@ final class StatusBarController: NSObject {
 
         NSApp.activate(ignoringOtherApps: true)
         panel.makeKeyAndOrderFront(nil)
+        // Status item clicks can race with the app activation; the panel is
+        // already on screen by now, so make sure it actually becomes key.
+        DispatchQueue.main.async { [weak self, weak panel] in
+            guard let self, let panel, self.panel === panel, panel.isVisible else { return }
+            panel.makeKey()
+        }
         installMonitors()
     }
 
@@ -180,13 +185,6 @@ final class StatusBarController: NSObject {
             }
             return event
         }
-        resignObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didResignActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            self?.closePopover()
-        }
     }
 
     private func removeMonitors() {
@@ -197,10 +195,6 @@ final class StatusBarController: NSObject {
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
-        }
-        if let resignObserver {
-            NotificationCenter.default.removeObserver(resignObserver)
-            self.resignObserver = nil
         }
     }
 
