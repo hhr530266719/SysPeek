@@ -117,6 +117,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
         let gpuY: CGFloat?
         let ioY: CGFloat
         let powerY: CGFloat?
+        let volumeY: CGFloat
         let divider2Y: CGFloat
         let processY: CGFloat
         let processColumnsY: CGFloat
@@ -140,6 +141,10 @@ final class PopoverView: NSView, NSViewToolTipOwner {
     private let intervalPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let activityButton = NSButton(frame: .zero)
     private let quitButton = NSButton(frame: .zero)
+    private let muteButton = NSButton(frame: .zero)
+    private let volumeSlider = NSSlider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
+    private let volumeController = VolumeController()
+    private var volumeState = VolumeController.State()
 
     private static let intervalValues: [Double] = [0.5, 1.0, 2.0, 5.0]
 
@@ -184,6 +189,27 @@ final class PopoverView: NSView, NSViewToolTipOwner {
             action: #selector(quitApp(_:))
         )
 
+        volumeSlider.controlSize = .small
+        volumeSlider.isContinuous = true
+        volumeSlider.focusRingType = .none
+        volumeSlider.isEnabled = false
+        volumeSlider.target = self
+        volumeSlider.action = #selector(volumeSliderChanged(_:))
+        addSubview(volumeSlider)
+        configureSymbolButton(
+            muteButton,
+            symbol: "speaker.slash.fill",
+            fallbackTitle: "🔇",
+            tooltip: "静音",
+            action: #selector(toggleMute(_:))
+        )
+        volumeController.onChange = { [weak self] state in
+            self?.volumeState = state
+            self?.updateVolumeControls()
+        }
+        updateVolumeControls()
+        volumeController.start()
+
         model.onRenderChange = { [weak self] _ in
             self?.refreshFromModel()
         }
@@ -193,6 +219,10 @@ final class PopoverView: NSView, NSViewToolTipOwner {
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        volumeController.stop()
     }
 
     override var isFlipped: Bool { true }
@@ -291,6 +321,41 @@ final class PopoverView: NSView, NSViewToolTipOwner {
         intervalPopup.frame = geometry.intervalRect
         activityButton.frame = geometry.activityRect
         quitButton.frame = geometry.quitRect
+        muteButton.frame = NSRect(x: 46, y: geometry.volumeY, width: 18, height: 18)
+        volumeSlider.frame = NSRect(x: 70, y: geometry.volumeY + 1, width: 246, height: 18)
+    }
+
+    private func updateVolumeControls() {
+        let available = volumeState.available
+        volumeSlider.isEnabled = available
+        if available {
+            volumeSlider.doubleValue = volumeState.value
+        } else {
+            volumeSlider.doubleValue = 0
+        }
+
+        let symbol: String
+        if !available {
+            symbol = "speaker"
+        } else if volumeState.muted {
+            symbol = "speaker.slash.fill"
+        } else if volumeState.value <= 0.001 {
+            symbol = "speaker.fill"
+        } else if volumeState.value < 0.5 {
+            symbol = "speaker.wave.1.fill"
+        } else {
+            symbol = "speaker.wave.2.fill"
+        }
+        muteButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "静音")
+        muteButton.isEnabled = available
+        muteButton.toolTip = available
+            ? (volumeState.muted ? "取消静音" : "静音")
+            : "当前音频输出不支持音量控制"
+        let device = volumeState.deviceName
+        volumeSlider.toolTip = available
+            ? (device.isEmpty ? "音量" : "\(device) 音量")
+            : "当前音频输出不支持音量控制"
+        needsDisplay = true
     }
 
     private func syncControlSelections() {
@@ -342,6 +407,9 @@ final class PopoverView: NSView, NSViewToolTipOwner {
         } else {
             powerY = nil
         }
+
+        let volumeY = y
+        y += 18 + Metrics.sectionSpacing
 
         let divider2Y = y
         y += 1 + Metrics.sectionSpacing
@@ -407,6 +475,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
             gpuY: gpuY,
             ioY: ioY,
             powerY: powerY,
+            volumeY: volumeY,
             divider2Y: divider2Y,
             processY: processY,
             processColumnsY: processColumnsY,
@@ -463,6 +532,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
         if let powerY = geometry.powerY {
             drawPower(snapshot: snapshot, y: powerY)
         }
+        drawVolume(y: geometry.volumeY)
         drawDivider(y: geometry.divider2Y)
         drawProcesses(snapshot: snapshot, y: geometry.processY, geometry: geometry)
         drawDivider(y: geometry.divider3Y)
@@ -828,6 +898,51 @@ final class PopoverView: NSView, NSViewToolTipOwner {
                 y: y
             )
         }
+    }
+
+    private func drawVolume(y: CGFloat) {
+        drawText(
+            "音量",
+            x: Metrics.padding,
+            y: y + 1,
+            width: Metrics.labelWidth,
+            font: Fonts.section,
+            color: .labelColor
+        )
+        let text: String
+        let color: NSColor
+        if volumeState.available {
+            text = Format.percent(volumeState.value, decimals: 0)
+            color = volumeState.muted ? .secondaryLabelColor : .labelColor
+        } else {
+            text = "—"
+            color = .tertiaryLabelColor
+        }
+        drawText(
+            text,
+            x: Metrics.width - Metrics.padding - 44,
+            y: y + 1,
+            width: 44,
+            font: Fonts.percent,
+            color: color,
+            alignment: .right
+        )
+    }
+
+    @objc private func volumeSliderChanged(_ sender: NSSlider) {
+        let value = sender.doubleValue
+        volumeState.value = value
+        volumeState.available = true
+        volumeController.setVolume(value)
+        needsDisplay = true
+    }
+
+    @objc private func toggleMute(_ sender: Any?) {
+        guard volumeState.available else { return }
+        let muted = !volumeState.muted
+        volumeState.muted = muted
+        volumeController.setMuted(muted)
+        updateVolumeControls()
     }
 
     private func drawProcesses(snapshot: Snapshot, y startY: CGFloat, geometry: Geometry) {

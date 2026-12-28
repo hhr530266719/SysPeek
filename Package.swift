@@ -19,8 +19,25 @@ let package = Package(
     ],
     targets: [
         .target(name: "SysPeekCore"),
+        // DDC/CI transport for external-display volume control on Apple Silicon.
+        // Based on m1ddc (MIT); see Sources/CDDC/LICENSE-m1ddc.
+        .target(
+            name: "CDDC",
+            path: "Sources/CDDC",
+            publicHeadersPath: "include",
+            cSettings: [
+                // m1ddc's vendored sources are manual-retain/release ObjC (non-ARC).
+                .unsafeFlags(["-fno-objc-arc"]),
+            ],
+            linkerSettings: [
+                .linkedFramework("CoreDisplay"),
+                .linkedFramework("CoreGraphics"),
+                .linkedFramework("IOKit"),
+                .linkedFramework("ApplicationServices"),
+            ]
+        ),
         .executableTarget(name: "SysPeekCLI", dependencies: ["SysPeekCore"]),
-        .executableTarget(name: "SysPeekApp", dependencies: ["SysPeekCore"]),
+        .executableTarget(name: "SysPeekApp", dependencies: ["SysPeekCore", "CDDC"]),
         .testTarget(name: "SysPeekCoreTests", dependencies: ["SysPeekCore"]),
     ]
 )

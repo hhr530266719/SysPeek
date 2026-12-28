@@ -44,6 +44,7 @@ SysPeek/
 │   │   ├── MonitorEngine.swift     采样调度与快照发布
 │   │   └── Format.swift            字节/速率/时长/进度条/ANSI
 │   ├── SysPeekCLI/main.swift      命令行
+│   ├── CDDC/                      外接显示器 DDC/CI 音量传输（源自 m1ddc，MIT）
 │   └── SysPeekApp/                菜单栏 App（AppKit NSStatusItem + 自绘 Popover 面板，无 SwiftUI）
 ├── Assets/                     AppIcon.png（1024 源图）+ AppIcon.icns（打包用）
 ├── Tests/SysPeekCoreTests/     25 项单元 + 集成测试
