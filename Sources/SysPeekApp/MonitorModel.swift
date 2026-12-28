@@ -11,11 +11,11 @@ import SysPeekCore
 /// Two display modes keep the app cheap:
 ///
 /// * **Collapsed** (popover closed): only the menu bar text matters. The engine
-///   runs in `minimal` scope at a slow cadence, and the status item is only
-///   touched when the rendered text actually changes. On macOS 27 a single
-///   `NSStatusItem` title update costs on the order of 10 ms of CPU (it goes
-///   through MenuBarAgent), so skipping redundant updates matters far more than
-///   the sampling itself.
+///   samples CPU, memory, network and disk at a slow cadence, and the status
+///   item is only touched when the rendered text actually changes. On macOS 27
+///   a single `NSStatusItem` title update costs on the order of 10 ms of CPU
+///   (it goes through MenuBarAgent), so skipping redundant updates matters far
+///   more than the sampling itself.
 /// * **Expanded** (popover open): full snapshots are published as one combined
 ///   `render` value, so a tick produces a single redraw instead of several.
 @MainActor
@@ -65,8 +65,9 @@ final class MonitorModel {
     /// True while the popover is on screen.
     private(set) var isExpanded = false
 
-    /// While the popover is closed only CPU and memory are sampled, and there
-    /// is no reason to wake up every second for two Mach calls.
+    /// While the popover is closed only the menu bar numbers (CPU, memory,
+    /// network, disk) are sampled, and there is no reason to wake up every
+    /// second.
     static let collapsedInterval: TimeInterval = 3.0
     static let collapsedLeeway: TimeInterval = 0.25
     let engine: MonitorEngine
@@ -76,8 +77,8 @@ final class MonitorModel {
         var configuration = MonitorEngine.Configuration()
         configuration.interval = Self.collapsedInterval
         configuration.leeway = Self.collapsedLeeway
-        // Start collapsed: a closed menu bar only needs the two Mach calls that
-        // produce the title.
+        // Start collapsed: the menu bar title only needs CPU, memory, network
+        // and disk rates.
         configuration.scope = Self.scope(expanded: false)
         configuration.historyCapacity = 120
         // Temperature moves slowly; a 5 s cadence trims HID IPC cost while the
@@ -105,9 +106,12 @@ final class MonitorModel {
     static func title(for snapshot: Snapshot) -> String {
         let cpu = Int((snapshot.cpu.usage * 100).rounded())
         let memory = Int((snapshot.memory.usedFraction * 100).rounded())
-        return "\(cpu)% \(memory)%"
+        let down = Format.shortRate(snapshot.network.received)
+        let up = Format.shortRate(snapshot.network.sent)
+        let read = Format.shortRate(snapshot.disk.readBytesPerSecond)
+        let write = Format.shortRate(snapshot.disk.writeBytesPerSecond)
+        return "\(cpu)% \(memory)%  ↓\(down) ↑\(up)  R\(read) W\(write)"
     }
-
     func start() {
         // One throwaway pass so the first visible numbers are rates, not zeros,
         // then let the user see something immediately rather than after a tick.
@@ -151,7 +155,7 @@ final class MonitorModel {
     }
 
     /// The popover opening is the signal to start sampling everything; while it
-    /// is closed SysPeek drops to two Mach calls and a slower cadence.
+    /// is closed SysPeek keeps only the menu bar figures and a slower cadence.
     func setExpanded(_ expanded: Bool) {
         guard expanded != isExpanded else { return }
         isExpanded = expanded
@@ -182,8 +186,10 @@ final class MonitorModel {
         scope.processes = expanded
         scope.processDetails = expanded
         scope.perCore = expanded
-        scope.network = expanded
-        scope.disk = expanded
+        // Network and disk rates are part of the default menu bar title, so
+        // keep sampling them while collapsed as well.
+        scope.network = true
+        scope.disk = true
         scope.battery = expanded
         scope.gpu = expanded
         scope.thermal = expanded

@@ -69,6 +69,7 @@ final class StatusBarController: NSObject {
             button.target = self
             button.action = #selector(togglePopover(_:))
             button.setAccessibilityLabel("SysPeek")
+            button.toolTip = "CPU / 内存 · 网络 ↓下载 ↑上传 · 磁盘 R读 W写"
         }
 
         model.onMenuBarTitleChange = { [weak self] title in
