@@ -95,6 +95,24 @@ public final class MediaEngineSampler {
     private var previousTimestamp: UInt64 = 0
     private var cached = MediaEngineSample()
 
+    /// Whether the machine actually publishes a wattage counter (unit `mJ`).
+    /// An M5 only lists `events` channels in `PMP / Energy`, which never carry
+    /// energy and are ignored by `update`; on such a machine the sampler can
+    /// never report GPU/decoder wattage.
+    private var hasUsableEnergyCounter = false
+    /// Consecutive deltas that contained no decoder-traffic channel.
+    private var probeMisses = 0
+    /// Start of the current back-off window, 0 when actively sampling.
+    private var dormantSince: UInt64 = 0
+    /// How long to stay dormant after concluding the channels never report.
+    /// `IOReportCreateSamples` on an M5 costs ~10 ms even for five subscribed
+    /// channels, so polling forever for counters that never appear would burn
+    /// roughly half a percent of a core for nothing. A slow re-probe keeps the
+    /// door open should a future OS start emitting them.
+    private let dormantPeriod: TimeInterval = 60.0
+    /// Number of deltas with nothing usable before backing off.
+    private let missesBeforeDormant = 2
+
     /// Energy counters are cumulative, so the reading is an average over the
     /// interval between two reads. Two seconds keeps that average meaningful
     /// without paying the 1.65 ms sample cost on every tick.
@@ -160,9 +178,11 @@ public final class MediaEngineSampler {
         // Subscribe to a dozen channels, not seven thousand: sampling the full
         // set costs 86 ms, this costs well under a millisecond.
         let filtered = NSMutableDictionary()
-        filtered["IOReportChannels"] = Self.selectChannels(
-            from: dictionary, group: group, subGroup: subGroup, name: name
+        let selection = Self.selectChannels(
+            from: dictionary, group: group, subGroup: subGroup, name: name, unit: unit
         )
+        hasUsableEnergyCounter = selection.hasUsableEnergy
+        filtered["IOReportChannels"] = selection.channels
 
         var subbed: CFMutableDictionary?
         // Deliberately never released: one object per process, and
@@ -199,11 +219,12 @@ public final class MediaEngineSampler {
         from dictionary: CFDictionary,
         group: ChannelGetStringFn,
         subGroup: ChannelGetStringFn,
-        name: ChannelGetStringFn
-    ) -> [Any] {
+        name: ChannelGetStringFn,
+        unit: ChannelGetStringFn
+    ) -> (channels: [Any], hasUsableEnergy: Bool) {
         guard let raw = CFDictionaryGetValue(
             dictionary, Unmanaged.passUnretained("IOReportChannels" as CFString).toOpaque()
-        ) else { return [] }
+        ) else { return ([], false) }
 
         func string(_ pointer: UnsafeMutableRawPointer?) -> String {
             guard let pointer else { return "" }
@@ -213,6 +234,7 @@ public final class MediaEngineSampler {
         // +0: the array is owned by `dictionary`, which the sampler retains.
         let array = Unmanaged<CFArray>.fromOpaque(raw).takeUnretainedValue()
         var selected = [Any]()
+        var hasUsableEnergy = false
         for index in 0..<CFArrayGetCount(array) {
             guard let pointer = CFArrayGetValueAtIndex(array, index) else { continue }
             let channel = UnsafeMutableRawPointer(mutating: pointer)
@@ -223,6 +245,11 @@ public final class MediaEngineSampler {
             var wanted = false
             if groupName == "PMP", subGroupName.hasPrefix("Energy") {
                 wanted = wantedEnergyBlocks.contains(channelName)
+                // Only `mJ` channels are watts; the `events` counters some
+                // generations publish always read 0 and are ignored by `update`.
+                if wanted, string(unit(channel)) == "mJ" {
+                    hasUsableEnergy = true
+                }
             } else if groupName == "AMC Stats", subGroupName == "Perf Counters" {
                 wanted = isDecoderTraffic(channelName)
             }
@@ -230,7 +257,7 @@ public final class MediaEngineSampler {
             // +0 as well; `NSMutableDictionary` retains it on insertion.
             selected.append(Unmanaged<CFDictionary>.fromOpaque(channel).takeUnretainedValue())
         }
-        return selected
+        return (selected, hasUsableEnergy)
     }
 
     public func sample() -> MediaEngineSample {
@@ -242,6 +269,16 @@ public final class MediaEngineSampler {
         if cached.available, previousTimestamp != 0,
            machDeltaToSeconds(counterDelta(now, previousTimestamp)) < refreshInterval {
             return cached
+        }
+        // Backed off: serve the last reading and only re-probe occasionally.
+        if dormantSince != 0 {
+            if machDeltaToSeconds(counterDelta(now, dormantSince)) < dormantPeriod {
+                return cached
+            }
+            // Re-arm the window now: if this probe fails or yields nothing,
+            // the next one waits another full period instead of retrying every
+            // refresh interval.
+            dormantSince = now
         }
 
         guard let subscription,
@@ -265,7 +302,20 @@ public final class MediaEngineSampler {
 
         var result = MediaEngineSample()
         result.available = true
-        if update(&result, from: delta, elapsed: elapsed) { decoderReporting = true }
+        let sawDecoder = update(&result, from: delta, elapsed: elapsed)
+        if sawDecoder {
+            decoderReporting = true
+            probeMisses = 0
+            dormantSince = 0
+        } else if !hasUsableEnergyCounter {
+            // No decoder traffic and no wattage counter on this machine: the
+            // subscription can never produce anything beyond "不可读", so stop
+            // paying for it every couple of seconds.
+            probeMisses += 1
+            if probeMisses >= missesBeforeDormant {
+                dormantSince = now
+            }
+        }
         result.decoderReporting = decoderReporting
 
         cached = result

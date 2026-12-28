@@ -44,9 +44,10 @@ SysPeek/
 │   │   ├── MonitorEngine.swift     采样调度与快照发布
 │   │   └── Format.swift            字节/速率/时长/进度条/ANSI
 │   ├── SysPeekCLI/main.swift      命令行
-│   └── SysPeekApp/                菜单栏 App（SwiftUI MenuBarExtra）
+│   └── SysPeekApp/                菜单栏 App（AppKit NSStatusItem + 自绘 Popover 面板，无 SwiftUI）
+├── Assets/                     AppIcon.png（1024 源图）+ AppIcon.icns（打包用）
 ├── Tests/SysPeekCoreTests/     25 项单元 + 集成测试
-└── scripts/build-app.sh        构建并打包 .app
+└── scripts/build-app.sh        构建并打包 .app（自动带上 AppIcon）
 ```
 
 ---
@@ -122,8 +123,17 @@ syspeek -o -j -t 0 > all.json                # 导出全部进程
 | CPU / 内存 / 网络 / 磁盘 / GPU / 电池 | < 1 ms | Mach trap + 复用缓冲区 |
 | **完整 tick（含温度刷新）** | **~9 ms** | 1 Hz 下约占单核 0.9%，摊薄后 ~0.4% |
 
-菜单栏 App 收起时只保留 CPU + 内存两次 Mach 调用、间隔 3 秒，
-实测 30 秒窗口内 CPU 时间增长低于 `ps` 的厘秒精度（**< 0.03% 单核**），常驻内存 ~64 MB。
+菜单栏 App 收起时只保留 CPU + 内存两次 Mach 调用、间隔 3 秒，且只在状态栏文字真的变化时才更新按钮。
+在 Apple M5 / macOS 27 上实测 60 秒窗口：**收起时 ~0.2–0.5% 单核**（几乎全部花在状态栏文字更新本身，
+macOS 27 每次 `NSStatusItem` 标题更新约 10–15 ms，走 MenuBarAgent XPC）；
+面板展开（1 秒刷新、完整采集）时约 **2.5% 单核**，较旧版菜单栏实现的 5–11% 明显下降。
+较旧的 M1 上进程表更短、不触发 M5 的媒体计数器退避，采样部分成本会略低。
+
+内存（`phys_footprint`，活动监视器口径）实测：刚启动 **~15 MB**；打开过一次面板并关闭后 **~23–25 MB**；
+面板打开时约 **80 MB**——其中引擎 + 视图堆约 25 MB，其余约 50 MB 是 macOS 27 为"可见且每秒更新"的窗口
+分配的 GPU 合成缓冲（IOSurface / IOAccelerator / owned graphics）。后者是系统窗口成本：
+同一台机器上一个只有 80 行文字、每秒变化一次的 380×647 测试窗口也会从 16 MB 跳到 ~69 MB；
+采样引擎单独运行只有 ~11 MB，所以内存大头在 UI/窗口层，不在采样核心。
 
 关键取舍：
 
@@ -135,6 +145,8 @@ syspeek -o -j -t 0 > all.json                # 导出全部进程
 - **温度读得慢是刻意的，而且要限流。** `IOHIDServiceClientCopyEvent` 是一次约 1 ms 的 IPC 往返，系统会发布 40~60 个温度服务，全读一遍要 52 ms。所以：按 3 秒刷新并缓存（温度是秒级信号），按角色过滤到有意义的几类，并且**每个角色最多轮询 6 个** —— 同一封装内的 die 传感器彼此只差约 1 °C，而 SysPeek 上报的是最大值，把 M5 上全部 24 个都读一遍只会多花 17 ms、结果差不到 1 °C。热压力是廉价的进程内读取，仍然每次都刷新。
 - **`os_unfair_lock` 而非自旋锁。** 竞争时把线程直接交给内核，而不是空转烧核——对一个专门用来观察功耗的工具来说，这一点尤其重要。
 - **定时器带 leeway。** 内核可以把我们的唤醒与其它唤醒合并，而不是为我们单独唤醒 CPU。`MonitorEngine.Configuration.leeway` 就是这个参数。
+- **菜单栏和面板全部用 AppKit，不链接 SwiftUI。** 状态栏只用一个 `NSStatusItem`，标题仅在文字变化时写入，面板打开时最多每 3 秒刷新一次（macOS 27 单次状态栏更新约 10–15 ms，成本高于采样本身）。面板是一个自绘的 `PopoverView`：用量条、迷你曲线、核心柱状图、文字直接画进 `layer`；只有排序/刷新间隔两个 `NSPopUpButton` 和活动监视器/退出两个 `NSButton` 是子视图。面板用按需创建、关闭即释放的 borderless `NSPanel`；应用不再初始化 SwiftUI/Combine，刚启动 15 MB，关闭面板后回到 ~23 MB（SwiftUI 版本关闭后仍保持 ~46–51 MB）。macOS 27 上避免 `nonactivatingPanel` 和 `hidesOnDeactivate = false`，它们会把可见窗口推入额外的 GPU 合成路径，多出 ~50 MB。
+- **媒体引擎计数器的退避。** M5 上 `PMP / Energy` 只有 `events` 通道、`AVD` 通道订阅成功但永不出现在样本里，而 `IOReportCreateSamples` 即使只订阅 5 个通道也要 ~10 ms/次。确认"既没有可用 `mJ` 能量通道、连续两次 delta 也没有解码通道"后，采样器进入 60 秒休眠，只保留 `available=true, decoderReporting=false`（UI 仍如实显示"不可读"），不再每 2 秒付这 10 ms。M1 上首个 delta 就能看到解码通道（即使空闲也报 0），不会触发退避。
 
 ---
 
@@ -365,6 +377,10 @@ GPU   [████░░░░░░░░░░░░]   0.0%   显存 174 MB 
 
 M5 上确认过解码真的在跑（`VTDecoderXPCService` 35% CPU），所以"不可读"是如实陈述，
 不是探测失败。
+
+另外，M5 上 `IOReportCreateSamples` 即使只订阅 5 个通道也稳定要 ~10 ms/次（不是 1.65 ms），
+而这些通道永远给不出可用读数。所以采样器在确认"没有 `mJ` 能量通道、连续两次 delta 也没有解码通道"
+后会休眠 60 秒再重试一次：M5 上前几次之后成本趋近于零，M1 上首个 delta 就能看到解码通道，不受影响。
 
 ---
 
