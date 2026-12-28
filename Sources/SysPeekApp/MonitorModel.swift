@@ -69,13 +69,8 @@ final class MonitorModel {
     /// is no reason to wake up every second for two Mach calls.
     static let collapsedInterval: TimeInterval = 3.0
     static let collapsedLeeway: TimeInterval = 0.25
-    /// Even with the popover open, the menu bar text is refreshed at most this
-    /// often (each update costs an XPC round-trip to the menu bar host).
-    private static let expandedTitleInterval: TimeInterval = 3.0
-
     let engine: MonitorEngine
     private var lastTitle = ""
-    private var lastTitleUpdate = Date.distantPast
 
     init() {
         var configuration = MonitorEngine.Configuration()
@@ -85,6 +80,9 @@ final class MonitorModel {
         // produce the title.
         configuration.scope = Self.scope(expanded: false)
         configuration.historyCapacity = 120
+        // Temperature moves slowly; a 5 s cadence trims HID IPC cost while the
+        // popover is open without changing what the user perceives.
+        configuration.thermalRefreshInterval = 5.0
 
         engine = MonitorEngine(configuration: configuration)
 
@@ -122,12 +120,12 @@ final class MonitorModel {
 
     /// Receives every published snapshot on the main actor.
     private func apply(_ snapshot: Snapshot) {
-        let now = Date()
         let title = Self.title(for: snapshot)
-        if title != lastTitle,
-           !isExpanded || now.timeIntervalSince(lastTitleUpdate) >= Self.expandedTitleInterval {
+        // Each status item update costs an XPC round-trip to the menu bar host
+        // (~10-15 ms on macOS 27). While the popover is open it already shows
+        // CPU/memory, so keep the status title frozen until the popover closes.
+        if !isExpanded, title != lastTitle {
             lastTitle = title
-            lastTitleUpdate = now
             onMenuBarTitleChange?(title)
         }
 
@@ -169,6 +167,13 @@ final class MonitorModel {
             refresh()
         } else {
             engine.updateInterval(Self.collapsedInterval, leeway: Self.collapsedLeeway)
+            // Catch the menu bar up with the latest numbers right away instead
+            // of waiting for the next collapsed tick.
+            let title = Self.title(for: render.snapshot)
+            if title != lastTitle {
+                lastTitle = title
+                onMenuBarTitleChange?(title)
+            }
         }
     }
 

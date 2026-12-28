@@ -151,6 +151,8 @@ final class PopoverView: NSView, NSViewToolTipOwner {
     private var lastHeight: CGFloat = 0
     private var hoverTips: [HoverTip] = []
     private var tipByTag: [NSView.ToolTipTag: String] = [:]
+    private var installedTipTags: [NSView.ToolTipTag] = []
+    private var installedTipRects: [NSRect] = []
     private var tooltipSyncScheduled = false
 
     /// Called on the main actor when the content height changes (for example
@@ -1398,11 +1400,18 @@ final class PopoverView: NSView, NSViewToolTipOwner {
     }
 
     private func installToolTips() {
-        removeAllToolTips()
+        let rects = hoverTips.map(\.rect)
+        if rects != installedTipRects {
+            removeAllToolTips()
+            installedTipTags = hoverTips.map { addToolTip($0.rect, owner: self, userData: nil) }
+            installedTipRects = rects
+        }
+        // Text inside the same rectangles changes every tick (CPU %, core
+        // load); refresh the tag -> string map without re-registering tooltips
+        // with AppKit.
         tipByTag.removeAll(keepingCapacity: true)
-        for item in hoverTips {
-            let tag = addToolTip(item.rect, owner: self, userData: nil)
-            tipByTag[tag] = item.tip
+        for (index, tag) in installedTipTags.enumerated() where index < hoverTips.count {
+            tipByTag[tag] = hoverTips[index].tip
         }
     }
 

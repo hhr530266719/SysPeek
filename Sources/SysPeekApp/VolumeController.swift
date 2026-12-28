@@ -52,7 +52,7 @@ final class VolumeController {
             guard let self, !self.started else { return }
             self.started = true
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now(), repeating: .seconds(2), leeway: .milliseconds(250))
+            timer.schedule(deadline: .now(), repeating: .seconds(3), leeway: .milliseconds(300))
             timer.setEventHandler { [weak self] in
                 self?.poll()
             }
