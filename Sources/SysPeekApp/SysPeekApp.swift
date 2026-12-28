@@ -159,10 +159,18 @@ final class StatusBarController: NSObject {
             closePopover()
             return
         }
-        // Clicking the status item while the panel is open makes it resign
-        // key/visibility on mouse-down; by the time the action fires it already
-        // reads as closed. Don't immediately reopen in that case.
+        // Clicking the status item while the panel is open closes it.
         if Date().timeIntervalSince(lastClose) < 0.25 { return }
+        if let stalePanel = panel {
+            // A panel exists but is not visible (e.g. a previous activation
+            // race or display change hid it). Drop it before creating a fresh
+            // one so every click has a visible result.
+            removeMonitors()
+            hosting?.content.onPreferredHeightChange = nil
+            stalePanel.contentViewController = nil
+            self.panel = nil
+            self.hosting = nil
+        }
         guard let button = statusItem.button else { return }
 
         let hosting = PopoverViewController(model: model)
@@ -189,11 +197,12 @@ final class StatusBarController: NSObject {
         panel.isMovableByWindowBackground = false
         panel.isFloatingPanel = true
         panel.level = .popUpMenu
-        // Do not set hidesOnDeactivate = false: on macOS 27 that makes a
-        // borderless panel switch to a GPU-backed composition path (+50 MB of
-        // IOSurface/owned graphics buffers). The panel still closes via the
-        // didResignActive observer below, and the default hide-on-deactivate
-        // is consistent with that.
+        // Activation from a status-item click can race: the app may briefly
+        // resign active right after opening. An NSPanel hides on deactivate by
+        // default, which made the popup disappear intermittently. Keep the
+        // panel visible; clicking outside still closes it via the global mouse
+        // monitor below.
+        panel.hidesOnDeactivate = false
         panel.animationBehavior = .none
         panel.collectionBehavior = [.transient, .ignoresCycle, .fullScreenAuxiliary]
         panel.contentViewController = hosting
@@ -214,6 +223,7 @@ final class StatusBarController: NSObject {
         // already on screen by now, so make sure it actually becomes key.
         DispatchQueue.main.async { [weak self, weak panel] in
             guard let self, let panel, self.panel === panel, panel.isVisible else { return }
+            NSApp.activate(ignoringOtherApps: true)
             panel.makeKey()
         }
         installMonitors()
