@@ -3,44 +3,36 @@ import AppKit
 /// Draws the menu bar label as a template image so it adapts to light and
 /// dark menu bars.
 ///
-/// The layout is two columns:
+/// Both sides are two aligned rows in one 10.5 pt medium SF Mono grid:
 ///
-///     speedometer   14/ 72    ↓2.2M ↑77K
-///                             R3.3M W12K
+///     speedometer   CPU 14   ↓2.2M ↑77K
+///                   MEM 72   R3.3M W12K
 ///
-/// CPU/memory sits vertically centred on the left; network and disk are two
-/// symmetric rows on the right. Every field has a fixed width derived from the
-/// widest possible value (`100` for CPU/memory, four characters for rates).
-/// The right column uses a monospaced font so all four-character rates (and
-/// the symbol cells) have the same advance, and values are left-aligned in
-/// their cells. The status item therefore keeps one constant width: digits
-/// never push neighbouring items around as readings change. Fonts are 11.5 pt
-/// and 10.5 pt medium (up from 10/9 pt regular) so both columns stay legible
-/// and carry the same visual weight on Retina menu bars.
+/// CPU and memory sit on the left with explicit labels, network (top) and
+/// disk (bottom) on the right. Labels, values and symbols share baselines and
+/// start at fixed x positions. Every field has a fixed width derived from the
+/// widest possible value (`CPU`/`MEM` labels, `000` values, four-character
+/// rates), so the status item keeps one constant width.
 struct StatusItemRenderer {
-    let leftFont: NSFont
-    let rightFont: NSFont
+    let font: NSFont
 
-    init(
-        leftFont: NSFont = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium),
-        rightFont: NSFont = .monospacedSystemFont(ofSize: 10.5, weight: .medium)
-    ) {
-        self.leftFont = leftFont
-        self.rightFont = rightFont
+    init(font: NSFont = .monospacedSystemFont(ofSize: 10.5, weight: .medium)) {
+        self.font = font
     }
 
     private let iconWidth: CGFloat = 14
     private let iconGap: CGFloat = 3
     private let columnGap: CGFloat = 5
     private let pairGap: CGFloat = 4
+    private let labelGap: CGFloat = 3
     private let pad: CGFloat = 3
     private let height: CGFloat = 22
 
     /// Fixed field geometry. Every value is derived from font metrics and
     /// templates, never from the current readings.
     private struct Layout {
-        let leftFieldWidth: CGFloat
-        let slashWidth: CGFloat
+        let labelCellWidth: CGFloat
+        let valueCellWidth: CGFloat
         let leftWidth: CGFloat
         let symbolCellWidth: CGFloat
         let rateFieldWidth: CGFloat
@@ -49,23 +41,21 @@ struct StatusItemRenderer {
     }
 
     private var layout: Layout {
-        let leftFieldWidth = measure("100", font: leftFont)
-        let slashWidth = measure("/", font: leftFont)
-        let leftWidth = leftFieldWidth * 2 + slashWidth
-        let symbolCellWidth = ["↓", "↑", "R", "W"]
-            .map { measure($0, font: rightFont) }
-            .max() ?? 8
+        let labelCellWidth = ["CPU", "MEM"].map { measure($0, font: font) }.max() ?? 20
+        let valueCellWidth = measure("000", font: font)
+        let leftWidth = labelCellWidth + labelGap + valueCellWidth
+        let symbolCellWidth = ["↓", "↑", "R", "W"].map { measure($0, font: font) }.max() ?? 8
         var rateFieldWidth: CGFloat = 0
         for unit in ["B", "K", "M", "G", "T"] {
             for template in ["0.0" + unit, "000" + unit] {
-                rateFieldWidth = max(rateFieldWidth, measure(template, font: rightFont))
+                rateFieldWidth = max(rateFieldWidth, measure(template, font: font))
             }
         }
         let rightWidth = (symbolCellWidth + rateFieldWidth) * 2 + pairGap
         let width = pad + iconWidth + iconGap + leftWidth + columnGap + rightWidth + pad
         return Layout(
-            leftFieldWidth: leftFieldWidth,
-            slashWidth: slashWidth,
+            labelCellWidth: labelCellWidth,
+            valueCellWidth: valueCellWidth,
             leftWidth: leftWidth,
             symbolCellWidth: symbolCellWidth,
             rateFieldWidth: rateFieldWidth,
@@ -74,7 +64,7 @@ struct StatusItemRenderer {
         )
     }
 
-    /// The image width for any input. It depends only on the fonts and the
+    /// The image width for any input. It depends only on the font and the
     /// field templates, never on the current readings.
     var imageWidth: CGFloat { layout.width }
 
@@ -101,38 +91,26 @@ struct StatusItemRenderer {
         let write = splitToken(diskParts.count > 1 ? diskParts[1] : nil, fallback: "W")
 
         let layout = layout
-        let leftFont = self.leftFont
-        let rightFont = self.rightFont
-        let leftAttributes: [NSAttributedString.Key: Any] = [
-            .font: leftFont,
-            .foregroundColor: NSColor.black,
-        ]
-        let rightAttributes: [NSAttributedString.Key: Any] = [
-            .font: rightFont,
+        let font = self.font
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
             .foregroundColor: NSColor.black,
         ]
 
         // Draw origins are snapped to whole points so glyphs land on the
         // Retina pixel grid instead of being blurred by fractional offsets.
-        func drawRightAligned(_ text: String, x: CGFloat, width: CGFloat, y: CGFloat, attributes: [NSAttributedString.Key: Any], font: NSFont) {
-            let textWidth = measure(text, font: font)
-            NSAttributedString(string: text, attributes: attributes)
-                .draw(at: NSPoint(x: (x + width - textWidth).rounded(), y: y))
-        }
-
-        func drawLeftAligned(_ text: String, x: CGFloat, y: CGFloat, attributes: [NSAttributedString.Key: Any]) {
+        func drawLeft(_ text: String, x: CGFloat, y: CGFloat) {
             NSAttributedString(string: text, attributes: attributes)
                 .draw(at: NSPoint(x: x.rounded(), y: y))
         }
 
-        func drawCentered(_ text: String, x: CGFloat, width: CGFloat, y: CGFloat, attributes: [NSAttributedString.Key: Any], font: NSFont) {
+        func drawCentered(_ text: String, x: CGFloat, width: CGFloat, y: CGFloat) {
             let textWidth = measure(text, font: font)
             NSAttributedString(string: text, attributes: attributes)
                 .draw(at: NSPoint(x: (x + (width - textWidth) / 2).rounded(), y: y))
         }
 
-        let leftOriginY = originY(centeringCapAt: height / 2, font: leftFont)
-        let rowOrigins = rightRowOrigins()
+        let rowOrigins = rowOrigins()
 
         let image = NSImage(size: NSSize(width: layout.width, height: height), flipped: true) { rect in
             NSColor.clear.setFill()
@@ -145,20 +123,20 @@ struct StatusItemRenderer {
             }
 
             let leftX = pad + iconWidth + iconGap
-            drawRightAligned(cpuText, x: leftX, width: layout.leftFieldWidth, y: leftOriginY, attributes: leftAttributes, font: leftFont)
-            let slashX = leftX + layout.leftFieldWidth
-            drawCentered("/", x: slashX, width: layout.slashWidth, y: leftOriginY, attributes: leftAttributes, font: leftFont)
-            let memoryX = slashX + layout.slashWidth
-            drawRightAligned(memoryText, x: memoryX, width: layout.leftFieldWidth, y: leftOriginY, attributes: leftAttributes, font: leftFont)
+            let valueX = leftX + layout.labelCellWidth + labelGap
+            drawLeft("CPU", x: leftX, y: rowOrigins.first)
+            drawLeft(cpuText, x: valueX, y: rowOrigins.first)
+            drawLeft("MEM", x: leftX, y: rowOrigins.second)
+            drawLeft(memoryText, x: valueX, y: rowOrigins.second)
 
             let rightX = leftX + layout.leftWidth + columnGap
             let secondSymbolX = rightX + layout.symbolCellWidth + layout.rateFieldWidth + pairGap
 
             func drawRow(symbol1: String, value1: String, symbol2: String, value2: String, y: CGFloat) {
-                drawCentered(symbol1, x: rightX, width: layout.symbolCellWidth, y: y, attributes: rightAttributes, font: rightFont)
-                drawLeftAligned(value1, x: rightX + layout.symbolCellWidth, y: y, attributes: rightAttributes)
-                drawCentered(symbol2, x: secondSymbolX, width: layout.symbolCellWidth, y: y, attributes: rightAttributes, font: rightFont)
-                drawLeftAligned(value2, x: secondSymbolX + layout.symbolCellWidth, y: y, attributes: rightAttributes)
+                drawCentered(symbol1, x: rightX, width: layout.symbolCellWidth, y: y)
+                drawLeft(value1, x: rightX + layout.symbolCellWidth, y: y)
+                drawCentered(symbol2, x: secondSymbolX, width: layout.symbolCellWidth, y: y)
+                drawLeft(value2, x: secondSymbolX + layout.symbolCellWidth, y: y)
             }
             drawRow(symbol1: down.symbol, value1: down.value, symbol2: up.symbol, value2: up.value, y: rowOrigins.first)
             drawRow(symbol1: read.symbol, value1: read.value, symbol2: write.symbol, value2: write.value, y: rowOrigins.second)
@@ -169,21 +147,21 @@ struct StatusItemRenderer {
     }
 
     /// Draw origin y that centres a line's cap-height band on `centerY`.
-    private func originY(centeringCapAt centerY: CGFloat, font: NSFont) -> CGFloat {
+    private func originY(centeringCapAt centerY: CGFloat) -> CGFloat {
         // Text drawn at origin y has its baseline at y + font.ascender.
-        let baseline = centerY + font.capHeight / 2
-        return (baseline - font.ascender).rounded()
+        (centerY + font.capHeight / 2 - font.ascender).rounded()
     }
 
-    /// Draw origins for the upper and lower right-hand rows, balanced so the
-    /// two rows are symmetric about the 22 pt status item.
-    private func rightRowOrigins() -> (first: CGFloat, second: CGFloat) {
-        let cap = rightFont.capHeight
+    /// Draw origins for the upper and lower rows, balanced so both columns
+    /// are symmetric about the 22 pt status item and share baselines.
+    private func rowOrigins() -> (first: CGFloat, second: CGFloat) {
+        let cap = font.capHeight
         let available = height - 2 * cap
         let margin = available * 0.22
-        let first = originY(centeringCapAt: margin + cap / 2, font: rightFont)
-        let second = originY(centeringCapAt: height - margin - cap / 2, font: rightFont)
-        return (first, second)
+        return (
+            first: originY(centeringCapAt: margin + cap / 2),
+            second: originY(centeringCapAt: height - margin - cap / 2)
+        )
     }
 
     private func splitToken(_ token: String?, fallback: String) -> (symbol: String, value: String) {

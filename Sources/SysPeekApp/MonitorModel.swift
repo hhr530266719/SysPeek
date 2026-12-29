@@ -115,8 +115,9 @@ final class MonitorModel {
         let up = compactRate(snapshot.network.sent)
         let read = compactRate(snapshot.disk.readBytesPerSecond)
         let write = compactRate(snapshot.disk.writeBytesPerSecond)
-        // Three parts, rendered into a template image by the status item:
-        // CPU/内存 on the left, network and disk as two centred rows on the right.
+        // Three parts, rendered into a two-row template image by the status
+        // item: CPU and memory as two labelled rows on the left, network and
+        // disk on the right.
         return "\(cpu)/\(memory)\n↓\(down) ↑\(up)\nR\(read) W\(write)"
     }
 
