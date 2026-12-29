@@ -53,6 +53,8 @@ final class StatusBarController: NSObject {
     private var panel: PopoverPanel?
     private var hosting: PopoverViewController?
     private var lastClose = Date.distantPast
+    private var openedAt = Date.distantPast
+    private var openedAtLocation = NSPoint.zero
     private var eventMonitor: Any?
     private var keyMonitor: Any?
     private let statusRenderer = StatusItemRenderer()
@@ -150,6 +152,8 @@ final class StatusBarController: NSObject {
         positionPanel(panel, size: finalSize)
 
         NSApp.activate(ignoringOtherApps: true)
+        openedAt = Date()
+        openedAtLocation = NSEvent.mouseLocation
         panel.makeKeyAndOrderFront(nil)
         // Status item clicks can race with the app activation; the panel is
         // already on screen by now, so make sure it actually becomes key.
@@ -188,7 +192,19 @@ final class StatusBarController: NSObject {
     private func installMonitors() {
         removeMonitors()
         eventMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
-            self?.closePopover()
+            guard let self else { return }
+            let location = NSEvent.mouseLocation
+            // The click that opens the panel can be re-posted by the menu bar
+            // as another leftMouseDown. Do not treat it (or any click on the
+            // status item itself) as an outside click.
+            let sinceOpen = Date().timeIntervalSince(self.openedAt)
+            if sinceOpen < 0.35 {
+                let dx = location.x - self.openedAtLocation.x
+                let dy = location.y - self.openedAtLocation.y
+                if dx * dx + dy * dy < 20 * 20 { return }
+            }
+            if self.statusItemScreenFrame.insetBy(dx: -2, dy: -2).contains(location) { return }
+            self.closePopover()
         }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.keyCode == 53 {
@@ -197,6 +213,11 @@ final class StatusBarController: NSObject {
             }
             return event
         }
+    }
+
+    private var statusItemScreenFrame: NSRect {
+        guard let button = statusItem.button, let window = button.window else { return .zero }
+        return window.convertToScreen(button.convert(button.bounds, to: nil))
     }
 
     private func removeMonitors() {
