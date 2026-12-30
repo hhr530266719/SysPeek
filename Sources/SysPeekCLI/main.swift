@@ -7,12 +7,14 @@ import SysPeekCore
 // A signal handler cannot capture context, so the flag is global and
 // `sig_atomic_t`-typed, which is the only thing that is safe to touch here.
 nonisolated(unsafe) var gInterrupted: sig_atomic_t = 0
+nonisolated(unsafe) var gInterruptSignal: sig_atomic_t = 0
 
 // MARK: - Options
 
 struct Options {
     var interval: Double = 1.0
     var count: Int?
+    var watch = false
     var top: Int = 8
     var sort: ProcessSort = .cpu
     var perCore = false
@@ -39,11 +41,11 @@ SysPeek — 高性能 macOS 资源监控
 用法: syspeek [选项]
 
 采样:
-  -i, --interval <秒>   采样间隔 (默认 1.0)
-  -n, --count <次>      采样指定次数后退出 (默认: 终端下持续运行, 管道中只输出一次)
-  -o, --once            只输出一次
-  -w, --watch           持续输出
-      --warmup <秒>     首次采样前的预热时间, 用于让速率类指标有基线 (默认 0.35, 0 = 跳过)
+  -i, --interval <秒>   采样间隔, 0.05~86400 (默认 1.0)
+  -n, --count <次>      采样指定次数后退出 (与 -o/-w 互斥)
+  -o, --once            只输出一次 (与 -n/-w 互斥)
+  -w, --watch           持续输出, 管道/重定向中同样持续 (与 -n/-o 互斥)
+      --warmup <秒>     首次采样前的预热时间, 0~60 (默认 0.35)
 
 进程:
   -t, --top <n>         进程榜显示条数, 0 表示全部 (默认 8)
@@ -57,7 +59,7 @@ SysPeek — 高性能 macOS 资源监控
   -c, --cores           显示每核心占用
   -j, --json            输出 JSON (持续模式下为 JSON Lines)
   -C, --compact         单行紧凑输出
-  -p, --plain           纯文本, 不使用 ANSI 颜色与光标重绘
+  -p, --plain           纯文本, 不使用 ANSI 颜色与光标重绘 (NO_COLOR 同效)
       --smc             打印 SMC 键诊断（排查风扇/温度不可用）
       --sensors         列出全部 HID 温度传感器及其归属角色
   -h, --help            显示本帮助
@@ -79,6 +81,7 @@ func fail(_ message: String) -> Never {
 func parseArguments(_ arguments: [String]) -> Options {
     var options = Options()
     var index = 0
+    var repetitionModes = Set<String>()
 
     func nextValue(_ flag: String) -> String {
         index += 1
@@ -86,13 +89,23 @@ func parseArguments(_ arguments: [String]) -> Options {
         return arguments[index]
     }
 
+    func noteRepetitionMode(_ mode: String, _ flag: String) {
+        if repetitionModes.contains(where: { $0 != mode }) {
+            fail("\(flag) 不能与 -n/--count、-o/--once、-w/--watch 中的其他选项同时使用")
+        }
+        repetitionModes.insert(mode)
+    }
+
     while index < arguments.count {
         let argument = arguments[index]
         switch argument {
         case "-i", "--interval":
-            guard let value = Double(nextValue(argument)), value > 0 else { fail("间隔必须是正数") }
+            guard let value = Double(nextValue(argument)),
+                  value.isFinite, value >= 0.05, value <= 86400
+            else { fail("间隔必须是 0.05 到 86400 之间的有限数值") }
             options.interval = value
         case "-n", "--count":
+            noteRepetitionMode("count", argument)
             guard let value = Int(nextValue(argument)), value > 0 else { fail("次数必须是正整数") }
             options.count = value
         case "-t", "--top":
@@ -105,12 +118,16 @@ func parseArguments(_ arguments: [String]) -> Options {
             }
             options.sort = sort
         case "--warmup":
-            guard let value = Double(nextValue(argument)), value >= 0 else { fail("预热时间必须是非负数") }
+            guard let value = Double(nextValue(argument)),
+                  value.isFinite, value >= 0, value <= 60
+            else { fail("预热时间必须是 0 到 60 之间的有限数值") }
             options.warmup = value
         case "-o", "--once":
+            noteRepetitionMode("once", argument)
             options.count = 1
         case "-w", "--watch":
-            options.count = nil
+            noteRepetitionMode("watch", argument)
+            options.watch = true
         case "-c", "--cores":
             options.perCore = true
         case "-j", "--json":
@@ -200,16 +217,18 @@ func heatColor(
     palette.heat(value, text, low: low, high: high)
 }
 
-func renderHeader(_ snapshot: Snapshot, _ palette: ANSIPalette) -> String {
+func renderHeader(_ snapshot: Snapshot, _ options: Options, _ palette: ANSIPalette) -> String {
     let system = snapshot.system
     let left = palette.bold("SysPeek")
-    let parts = [
+    var parts = [
         system.chip,
         system.osVersion,
         "运行 " + Format.uptime(system.uptime),
-        "\(snapshot.processCount) 进程",
-        String(format: "采样 %.2f ms", snapshot.sampleDuration * 1000),
     ]
+    if options.showProcesses {
+        parts.append("\(snapshot.processCount) 进程")
+    }
+    parts.append(String(format: "采样 %.2f ms", snapshot.sampleDuration * 1000))
     return left + palette.dim("  ·  " + parts.joined(separator: "  ·  "))
 }
 
@@ -323,7 +342,8 @@ func renderGPU(_ snapshot: Snapshot, _ palette: ANSIPalette) -> String? {
         } else {
             line += palette.dim("   媒体引擎 空闲")
         }
-    } else {
+    }
+    if gpu.rendererUtilization > 0.005 || !media.available {
         line += palette.dim("   渲染器 ") + Format.percent(gpu.rendererUtilization)
     }
     return line
@@ -377,7 +397,11 @@ func renderBattery(_ snapshot: Snapshot, _ palette: ANSIPalette) -> String? {
     if let adapterWatts = battery.adapterWatts {
         line += palette.dim("   适配器 \(adapterWatts)W")
     }
-    line += palette.dim("   剩余 ") + Format.minutes(battery.minutesRemaining)
+    if battery.isCharging {
+        line += palette.dim("   充满还需 ") + Format.minutes(battery.minutesRemaining)
+    } else if !battery.isPluggedIn {
+        line += palette.dim("   剩余 ") + Format.minutes(battery.minutesRemaining)
+    }
     line += palette.dim("   循环 \(battery.cycleCount) 次")
     if battery.healthFraction > 0 {
         line += palette.dim("   健康 ") + heatColor(palette, 1 - battery.healthFraction, Format.percent(battery.healthFraction, decimals: 1), low: 0.2, high: 0.35)
@@ -427,9 +451,10 @@ func renderProcesses(_ snapshot: Snapshot, _ options: Options, _ palette: ANSIPa
     let energyWidth = 8
     let wakeWidth = 8
 
-    // Name gets whatever is left, with a sane floor.
-    let fixed = 2 + pidWidth + cpuWidth + memWidth + diskWidth + energyWidth + wakeWidth
-    let nameWidth = max(12, width - fixed)
+    // Name gets whatever is left, with a sane floor. The row prefix includes
+    // the two leading and two trailing spaces that surround the columns.
+    let rowPrefixWidth = 2 + pidWidth + cpuWidth + memWidth + diskWidth + energyWidth + wakeWidth + 2
+    let nameWidth = max(8, width - rowPrefixWidth)
 
     var header = "  " + pad("PID", to: pidWidth)
     header += pad("CPU%", to: cpuWidth, rightAligned: true)
@@ -463,7 +488,7 @@ func renderProcesses(_ snapshot: Snapshot, _ options: Options, _ palette: ANSIPa
 
 func renderPanel(_ snapshot: Snapshot, _ options: Options, _ palette: ANSIPalette, width: Int) -> String {
     var lines = [String]()
-    lines.append(renderHeader(snapshot, palette))
+    lines.append(renderHeader(snapshot, options, palette))
     lines.append(palette.dim(String(repeating: "─", count: min(width, 110))))
     lines.append(contentsOf: renderCPU(snapshot, options, palette))
     lines.append(contentsOf: renderMemory(snapshot, palette))
@@ -500,20 +525,32 @@ func renderCompact(_ snapshot: Snapshot, _ options: Options, palette: ANSIPalett
 
 // MARK: - JSON
 
+let iso8601Formatter: ISO8601DateFormatter = {
+    let formatter = ISO8601DateFormatter()
+    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return formatter
+}()
+
 let jsonEncoder: JSONEncoder = {
     let encoder = JSONEncoder()
-    encoder.dateEncodingStrategy = .iso8601
+    encoder.dateEncodingStrategy = .custom { date, encoder in
+        var container = encoder.singleValueContainer()
+        try container.encode(iso8601Formatter.string(from: date))
+    }
     encoder.outputFormatting = [.sortedKeys]
     return encoder
 }()
 
 func jsonLine(_ snapshot: Snapshot) -> String {
-    guard let data = try? jsonEncoder.encode(snapshot),
-          let text = String(data: data, encoding: .utf8)
-    else {
-        return "{}"
+    do {
+        let data = try jsonEncoder.encode(snapshot)
+        guard let text = String(data: data, encoding: .utf8) else {
+            fail("JSON 编码结果不是有效 UTF-8")
+        }
+        return text
+    } catch {
+        fail("JSON 编码失败: \(error)")
     }
-    return text
 }
 
 // MARK: - Terminal
@@ -529,42 +566,99 @@ func terminalWidth() -> Int {
     return 110
 }
 
-func hideCursor() { FileHandle.standardOutput.write(Data("\u{1B}[?25l".utf8)) }
-func showCursor() { FileHandle.standardOutput.write(Data("\u{1B}[?25h".utf8)) }
+nonisolated(unsafe) var gStdoutClosed = false
+nonisolated(unsafe) var gAltScreenActive = false
+
+/// Unbuffered stdout writer: keeps `-w`/`-j` pipes flushing line by line and
+/// turns a closed downstream pipe (EPIPE) into a clean shutdown instead of a
+/// SIGPIPE crash.
+func writeStdout(_ text: String) {
+    guard !gStdoutClosed else { return }
+    var data = Data(text.utf8)
+    data.withUnsafeMutableBytes { buffer in
+        guard let base = buffer.baseAddress else { return }
+        let total = buffer.count
+        var offset = 0
+        while offset < total {
+            let written = Darwin.write(STDOUT_FILENO, base.advanced(by: offset), total - offset)
+            if written > 0 {
+                offset += written
+            } else if written < 0 && errno == EINTR {
+                continue
+            } else {
+                gStdoutClosed = true
+                return
+            }
+        }
+    }
+}
+
+func beginInPlaceRedraw() {
+    guard !gAltScreenActive else { return }
+    gAltScreenActive = true
+    // Alternate screen + absolute cursor home. Redrawing from the top-left
+    // handles line wrapping and terminal resizes without relative-offset drift.
+    writeStdout("\u{1B}[?1049h\u{1B}[H\u{1B}[2J\u{1B}[?25l")
+}
+
+func endInPlaceRedraw() {
+    guard gAltScreenActive else { return }
+    gAltScreenActive = false
+    writeStdout("\u{1B}[0m\u{1B}[?25h\u{1B}[?1049l")
+}
 
 // MARK: - Entry point
 
 let options = parseArguments(Array(CommandLine.arguments.dropFirst()))
 
+signal(SIGPIPE, SIG_IGN)
+signal(SIGINT) { _ in
+    if gInterrupted == 0 { gInterruptSignal = SIGINT }
+    gInterrupted = 1
+}
+signal(SIGTERM) { _ in
+    if gInterrupted == 0 { gInterruptSignal = SIGTERM }
+    gInterrupted = 1
+}
+
+atexit {
+    endInPlaceRedraw()
+}
+
 if options.showHelp {
-    print(helpText)
+    writeStdout(helpText + "\n")
     exit(0)
 }
 if options.showVersion {
-    print("SysPeek 1.0.0")
+    writeStdout("SysPeek \(SysPeekVersion.string)\n")
     exit(0)
 }
 if options.smcProbe {
-    print("SMC 键诊断 (\(SystemProbe.modelIdentifier) / \(SystemProbe.chipName))")
+    writeStdout("SMC 键诊断 (\(SystemProbe.modelIdentifier) / \(SystemProbe.chipName))\n")
     for entry in SMCDiagnostics.probe() {
-        print("  " + pad(entry.key, to: 8) + entry.detail)
+        writeStdout("  " + pad(entry.key, to: 8) + entry.detail + "\n")
     }
     exit(0)
 }
 if options.sensorDump {
     let sensors = ThermalDiagnostics.allSensors()
-    print("HID 温度传感器 (\(SystemProbe.modelIdentifier) / \(SystemProbe.chipName)) — 共 \(sensors.count) 个")
+    writeStdout("HID 温度传感器 (\(SystemProbe.modelIdentifier) / \(SystemProbe.chipName)) — 共 \(sensors.count) 个\n")
     for sensor in sensors {
         let role = sensor.role ?? "—"
         let value = sensor.value.isFinite ? String(format: "%7.2f", sensor.value) : "   n/a"
-        print("  " + pad(role, to: 9) + pad(sensor.name, to: 30) + value)
+        writeStdout("  " + pad(role, to: 9) + pad(sensor.name, to: 30) + value + "\n")
     }
     exit(0)
 }
 
+let environment = ProcessInfo.processInfo.environment
+let noColor = environment["NO_COLOR"].map { !$0.isEmpty } ?? false
 let isTTY = isatty(STDOUT_FILENO) == 1
-let palette = ANSIPalette(enabled: isTTY && !options.plain && !options.json && !options.compact)
-let repetitions = options.count ?? (isTTY ? 0 : 1)
+let palette = ANSIPalette(
+    enabled: isTTY && !options.plain && !options.json && !options.compact
+        && !noColor && environment["TERM"] != "dumb"
+)
+let repetitions = options.count ?? (options.watch ? 0 : (isTTY ? 0 : 1))
 
 var scope = SamplingScope()
 scope.processes = options.showProcesses
@@ -586,68 +680,70 @@ configuration.scope = scope
 
 let engine = MonitorEngine(configuration: configuration)
 
-// Restore the cursor no matter how we exit.
-atexit {
-    if isTTY, !options.plain { showCursor() }
-}
-
-signal(SIGINT) { _ in gInterrupted = 1 }
-signal(SIGTERM) { _ in gInterrupted = 1 }
-
 if options.warmup > 0 {
     engine.prime()
-    Thread.sleep(forTimeInterval: options.warmup)
+    // Sleep in slices so Ctrl-C/SIGTERM still interrupts the warmup.
+    var remaining = options.warmup
+    while remaining > 0 && gInterrupted == 0 {
+        let slice = min(0.1, remaining)
+        Thread.sleep(forTimeInterval: slice)
+        remaining -= slice
+    }
 }
 
-let width = terminalWidth()
+var width = terminalWidth()
 let useInPlaceRedraw = isTTY && repetitions != 1 && !options.json && !options.compact && !options.plain
 
-if useInPlaceRedraw {
-    hideCursor()
+if useInPlaceRedraw && gInterrupted == 0 {
+    beginInPlaceRedraw()
 }
 
 var iteration = 0
-var previousLineCount = 0
+var lastPanel: String?
 
 while true {
-    if gInterrupted != 0 { break }
+    if gInterrupted != 0 || gStdoutClosed { break }
 
+    let cycleStart = Date()
     let snapshot = engine.sampleNow()
 
     if options.json {
-        print(jsonLine(snapshot))
+        writeStdout(jsonLine(snapshot) + "\n")
     } else if options.compact {
-        print(renderCompact(snapshot, options, palette: palette))
+        writeStdout(renderCompact(snapshot, options, palette: palette) + "\n")
     } else {
+        width = terminalWidth()
         let panel = renderPanel(snapshot, options, palette, width: width)
         if useInPlaceRedraw {
-            var output = ""
-            if previousLineCount > 0 {
-                output += "\u{1B}[\(previousLineCount)A"
-            }
-            output += "\u{1B}[0J" + panel + "\n"
-            FileHandle.standardOutput.write(Data(output.utf8))
-            previousLineCount = panel.split(separator: "\n", omittingEmptySubsequences: false).count
+            lastPanel = panel
+            writeStdout("\u{1B}[H\u{1B}[0J" + panel + "\n")
         } else {
-            print(panel)
-            print()
+            writeStdout(panel + "\n\n")
         }
     }
+    if gStdoutClosed { break }
 
     iteration += 1
     if repetitions > 0, iteration >= repetitions { break }
 
-    // Sleep in slices so Ctrl-C stays responsive, with drift correction so the
-    // long-run sampling cadence stays honest.
-    let deadline = Date().addingTimeInterval(options.interval)
+    // Sleep in slices so Ctrl-C stays responsive. The deadline is anchored to
+    // the start of the cycle so sampling/rendering time does not stretch the
+    // cadence; if a cycle overruns, the next one starts immediately instead of
+    // bursting to catch up.
+    let deadline = cycleStart.addingTimeInterval(options.interval)
     while true {
-        if gInterrupted != 0 { break }
+        if gInterrupted != 0 || gStdoutClosed { break }
         let remaining = deadline.timeIntervalSinceNow
         if remaining <= 0 { break }
         Thread.sleep(forTimeInterval: min(0.1, remaining))
     }
 }
 
-if useInPlaceRedraw {
-    showCursor()
+endInPlaceRedraw()
+if gInterrupted == 0, useInPlaceRedraw, let lastPanel {
+    writeStdout(lastPanel + "\n")
 }
+if gInterrupted != 0 {
+    exit(128 + gInterruptSignal)
+}
+exit(0)

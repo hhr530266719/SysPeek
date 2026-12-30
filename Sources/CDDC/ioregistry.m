@@ -6,9 +6,47 @@
 #include "ioregistry.h"
 #include "utils.h"
 
-static CFTypeRef getCFStringRef(io_service_t service, char* key) {
+static CFTypeRef getCFStringRef(io_service_t service, const char* key) {
     CFStringRef cfstring = CFStringCreateWithCString(kCFAllocatorDefault, key, kCFStringEncodingASCII);
-    return IORegistryEntrySearchCFProperty(service, kIOServicePlane, cfstring, kCFAllocatorDefault, kIORegistryIterateRecursively);
+    if (cfstring == NULL) {
+        return NULL;
+    }
+    CFTypeRef value = IORegistryEntrySearchCFProperty(service, kIOServicePlane, cfstring, kCFAllocatorDefault, kIORegistryIterateRecursively);
+    CFRelease(cfstring);
+    return value;
+}
+
+static NSString *copyStringProperty(CFTypeRef value) {
+    if (value == NULL || CFGetTypeID(value) != CFStringGetTypeID()) {
+        return nil;
+    }
+    return (NSString *)CFRetain(value);
+}
+
+static void releaseStringProperty(NSString **value) {
+    if (*value != nil) {
+        CFRelease((CFTypeRef)*value);
+        *value = nil;
+    }
+}
+
+void releaseDisplayInfos(DisplayInfos *displays, int count) {
+    if (displays == NULL) {
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        DisplayInfos *display = displays + i;
+        if (display->adapter != MACH_PORT_NULL) {
+            IOObjectRelease(display->adapter);
+            display->adapter = MACH_PORT_NULL;
+        }
+        releaseStringProperty(&display->ioLocation);
+        releaseStringProperty(&display->uuid);
+        releaseStringProperty(&display->edid);
+        releaseStringProperty(&display->productName);
+        releaseStringProperty(&display->manufacturer);
+        releaseStringProperty(&display->alphNumSerial);
+    }
 }
 
 Boolean isMCDP29XXProxy(io_service_t proxy) {
@@ -36,15 +74,22 @@ Boolean isMCDP29XXProxy(io_service_t proxy) {
 }
 
 CGDisplayCount getOnlineDisplayInfos(DisplayInfos* displayInfos) {
+    if (displayInfos == NULL) {
+        return 0;
+    }
     // Getting online display list and count
-    CGDisplayCount screenCount;
+    CGDisplayCount screenCount = 0;
     CGDirectDisplayID screenList[MAX_DISPLAYS];
-    CGGetOnlineDisplayList(MAX_DISPLAYS, screenList, &screenCount);
+    if (CGGetOnlineDisplayList(MAX_DISPLAYS, screenList, &screenCount) != kCGErrorSuccess) {
+        return 0;
+    }
 
     int validDisplayCount = 0;
     // Fetching each display infos from IOKit
     for (int i = 0; i < (int)screenCount && validDisplayCount < MAX_DISPLAYS; i++) {
         DisplayInfos *currDisplay = displayInfos + validDisplayCount;
+        memset(currDisplay, 0, sizeof(*currDisplay));
+        currDisplay->adapter = MACH_PORT_NULL;
         currDisplay->id = screenList[i];
 
         // This is a private API, but it's a shortcut to get the system UUID
@@ -58,31 +103,57 @@ CGDisplayCount getOnlineDisplayInfos(DisplayInfos* displayInfos) {
         currDisplay->model = CGDisplayModelNumber(currDisplay->id);
         currDisplay->vendor = CGDisplayVendorNumber(currDisplay->id);
 
-        currDisplay->uuid = CFDictionaryGetValue(displayInfoDict, CFSTR("kCGDisplayUUID"));
-        currDisplay->ioLocation = CFDictionaryGetValue(displayInfoDict, CFSTR("IODisplayLocation"));
+        CFTypeRef uuid = CFDictionaryGetValue(displayInfoDict, CFSTR("kCGDisplayUUID"));
+        CFTypeRef ioLocation = CFDictionaryGetValue(displayInfoDict, CFSTR("IODisplayLocation"));
 
-        // Skip virtual displays (like Sidecar/AirPlay) that don't have required properties
-        if (currDisplay->uuid == NULL || currDisplay->ioLocation == NULL) {
+        // Skip virtual displays (like Sidecar/AirPlay) or malformed entries that
+        // don't have the required properties.
+        if (uuid == NULL || ioLocation == NULL ||
+            CFGetTypeID(uuid) != CFStringGetTypeID() ||
+            CFGetTypeID(ioLocation) != CFStringGetTypeID()) {
+            CFRelease(displayInfoDict);
             continue;
         }
 
+        currDisplay->uuid = copyStringProperty(uuid);
+        currDisplay->ioLocation = copyStringProperty(ioLocation);
+
         // Retrieving IORegistry entry for display
-        currDisplay->adapter = IORegistryEntryCopyFromPath(kIOMainPortDefault, (CFStringRef)currDisplay->ioLocation);
+        currDisplay->adapter = IORegistryEntryCopyFromPath(kIOMainPortDefault, (CFStringRef)ioLocation);
+        CFRelease(displayInfoDict);
         if (currDisplay->adapter == MACH_PORT_NULL) {
+            releaseDisplayInfos(currDisplay, 1);
             continue;
         }
 
         // If successful, we can retrieve the EDID UUID, and other display attributes
-        currDisplay->edid = getCFStringRef(currDisplay->adapter, "EDID UUID");
-        CFDictionaryRef displayAttrs = getCFStringRef(currDisplay->adapter, "DisplayAttributes");
-        if (displayAttrs) {
-            NSDictionary* displayAttrsNS = (NSDictionary*)displayAttrs;
-            NSDictionary* productAttrs = [displayAttrsNS objectForKey:@"ProductAttributes"];
-            if (productAttrs) {
-                currDisplay->productName = [productAttrs objectForKey:@"ProductName"] ?: @"Unknown Display";
-                currDisplay->manufacturer = [productAttrs objectForKey:@"ManufacturerID"];
-                currDisplay->alphNumSerial = [productAttrs objectForKey:@"AlphanumericSerialNumber"];
+        CFTypeRef edid = getCFStringRef(currDisplay->adapter, "EDID UUID");
+        if (edid != NULL) {
+            currDisplay->edid = copyStringProperty(edid);
+            CFRelease(edid);
+        }
+
+        CFTypeRef displayAttrs = getCFStringRef(currDisplay->adapter, "DisplayAttributes");
+        if (displayAttrs != NULL && CFGetTypeID(displayAttrs) == CFDictionaryGetTypeID()) {
+            NSDictionary *displayAttrsNS = (NSDictionary *)displayAttrs;
+            id productAttrs = [displayAttrsNS objectForKey:@"ProductAttributes"];
+            if ([productAttrs isKindOfClass:[NSDictionary class]]) {
+                id productName = [productAttrs objectForKey:@"ProductName"];
+                if ([productName isKindOfClass:[NSString class]]) {
+                    currDisplay->productName = [productName copy];
+                }
+                id manufacturer = [productAttrs objectForKey:@"ManufacturerID"];
+                if ([manufacturer isKindOfClass:[NSString class]]) {
+                    currDisplay->manufacturer = [manufacturer copy];
+                }
+                id alphNumSerial = [productAttrs objectForKey:@"AlphanumericSerialNumber"];
+                if ([alphNumSerial isKindOfClass:[NSString class]]) {
+                    currDisplay->alphNumSerial = [alphNumSerial copy];
+                }
             }
+        }
+        if (displayAttrs != NULL) {
+            CFRelease(displayAttrs);
         }
 
         validDisplayCount++;
@@ -119,7 +190,7 @@ NSString *getDisplayIdentifier(DisplayInfos *display, char *identificationMethod
             display->model,
             display->serial];
     } else if (STR_EQ(identificationMethod, "ext")) {
-        return [NSString stringWithFormat:@"%d:%d:%d:%@:%@:%@",
+        return [NSString stringWithFormat:@"%u:%u:%u:%@:%@:%@",
             display->vendor,
             display->model,
             display->serial,
@@ -127,7 +198,7 @@ NSString *getDisplayIdentifier(DisplayInfos *display, char *identificationMethod
             display->alphNumSerial ?: @"",
             display->productName ?: @""];
     } else if (STR_EQ(identificationMethod, "full")) {
-        return [NSString stringWithFormat:@"%d:%d:%d:%@:%@:%@:%@",
+        return [NSString stringWithFormat:@"%u:%u:%u:%@:%@:%@:%@",
             display->vendor,
             display->model,
             display->serial,
@@ -145,7 +216,7 @@ DisplayInfos* selectDisplay(DisplayInfos *displays, int connectedDisplays, char 
     char *stop;
     long displayNumber = strtol(displayIdentifier, &stop, 10);
     if (*stop == '\0') {
-        return displayNumber <= connectedDisplays ? displays + (displayNumber - 1) : NULL;
+        return (displayNumber >= 1 && displayNumber <= connectedDisplays) ? displays + (displayNumber - 1) : NULL;
     }
 
     // Checking if an identification method is specified, otherwise defaulting to UUID
@@ -171,10 +242,15 @@ DisplayInfos* selectDisplay(DisplayInfos *displays, int connectedDisplays, char 
 }
 
 static kern_return_t getIORegistryRootIterator(io_iterator_t* iter) {
+    *iter = MACH_PORT_NULL;
     io_registry_entry_t root = IORegistryGetRootEntry(kIOMainPortDefault);
+    if (root == MACH_PORT_NULL) {
+        return KERN_FAILURE;
+    }
     kern_return_t ret = IORegistryEntryCreateIterator(root, kIOServicePlane, kIORegistryIterateRecursively, iter);
+    IOObjectRelease(root);
     if (ret != KERN_SUCCESS) {
-        IOObjectRelease(*iter);
+        *iter = MACH_PORT_NULL;
     }
     return ret;
 }
@@ -211,9 +287,13 @@ DDCTransport getDisplayDDCTransport(DisplayInfos* displayInfos) {
     while ((service = IOIteratorNext(iter)) != MACH_PORT_NULL) {
         if (IOObjectConformsTo(service, "IOMobileFramebuffer")) {
             uint64_t framebufferID;
-            framebufferMatchesDisplay =
+            // Keep the match once found: another framebuffer enumerated later
+            // must not clear it for the selected display.
+            if (!framebufferMatchesDisplay &&
                 IORegistryEntryGetRegistryEntryID(service, &framebufferID) == KERN_SUCCESS &&
-                framebufferID == selectedAdapterID;
+                framebufferID == selectedAdapterID) {
+                framebufferMatchesDisplay = true;
+            }
             IOObjectRelease(service);
             continue;
         }

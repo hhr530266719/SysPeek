@@ -163,6 +163,8 @@ public struct MemorySample: Codable, Sendable {
     public var wired: UInt64 = 0
     public var compressed: UInt64 = 0
     public var cached: UInt64 = 0
+    /// `free_count` pages, which already include speculative pages. This is
+    /// what `vm_stat` prints as "Pages free + Pages speculative".
     public var free: UInt64 = 0
     public var purgeable: UInt64 = 0
     public var swapTotal: UInt64 = 0
@@ -227,6 +229,10 @@ public struct NetworkInterfaceSample: Codable, Sendable, Identifiable {
     public var outputErrors: UInt64 = 0
     public var isLoopback: Bool = false
     public var isUp: Bool = false
+    /// Virtual/tunnel/bridge interfaces (utun, awdl, bridge, vmenet, ...). They
+    /// are listed in `interfaces` for completeness but excluded from the
+    /// headline totals so VPN/VM traffic is not counted twice.
+    public var isVirtual: Bool = false
 
     public init() {}
 
@@ -441,6 +447,12 @@ public struct SamplingScope: Sendable, Equatable {
     /// Extra per-process syscalls (`proc_pidinfo` for thread counts).
     public var processDetails: Bool = true
     public var perCore: Bool = true
+    /// While `processes` is off, keep a cheap `proc_pid_rusage` baseline so the
+    /// first expanded/one-shot sample already has a valid delta window instead
+    /// of reporting zeros (or averaging over the whole disabled period).
+    public var processBaseline: Bool = false
+    /// Same idea for per-core CPU ticks while `perCore` is off.
+    public var perCoreBaseline: Bool = false
     public var network: Bool = true
     public var disk: Bool = true
     public var battery: Bool = true

@@ -43,6 +43,12 @@ final class VolumeController {
     private var flushScheduled = false
     private var lastInteraction = Date.distantPast
 
+    private var defaultDeviceListener: AudioObjectPropertyListenerBlock?
+    private var listenedDevice: AudioDeviceID = 0
+    private var deviceListenerBlock: AudioObjectPropertyListenerBlock?
+    private var ddcFailures = 0
+    private var ddcRetryAfter = Date.distantPast
+
     deinit {
         timer?.cancel()
     }
@@ -51,6 +57,7 @@ final class VolumeController {
         queue.async { [weak self] in
             guard let self, !self.started else { return }
             self.started = true
+            self.installDefaultDeviceListener()
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
             timer.schedule(deadline: .now(), repeating: .seconds(3), leeway: .milliseconds(300))
             timer.setEventHandler { [weak self] in
@@ -62,10 +69,15 @@ final class VolumeController {
     }
 
     func stop() {
-        queue.async { [weak self] in
-            self?.timer?.cancel()
-            self?.timer = nil
-            self?.started = false
+        // Keep `self` alive until the queued cleanup runs so the last coalesced
+        // write is flushed to the device before shutdown.
+        queue.async { [self] in
+            flushWrites()
+            timer?.cancel()
+            timer = nil
+            started = false
+            removeDeviceListeners()
+            removeDefaultDeviceListener()
         }
     }
 
@@ -117,6 +129,9 @@ final class VolumeController {
                 var state = lastState
                 state.value = volume
                 publish(state, force: true)
+            } else {
+                // Let the UI fall back to the last confirmed hardware value.
+                publish(lastState, force: true)
             }
         }
 
@@ -135,6 +150,8 @@ final class VolumeController {
                 var state = lastState
                 state.muted = muted
                 publish(state, force: true)
+            } else {
+                publish(lastState, force: true)
             }
         }
     }
@@ -147,16 +164,35 @@ final class VolumeController {
         else { return }
 
         let device = defaultOutputDevice()
+        updateDeviceListeners(for: device)
         let deviceName = audioDeviceName(device) ?? ""
 
         if let core = readCoreAudioState(device) {
             coreDevice = device
+            ddcFailures = 0
+            ddcRetryAfter = .distantPast
             publish(
                 State(
                     available: true,
                     value: core.value,
                     muted: core.muted,
                     backend: .coreAudio,
+                    deviceName: deviceName
+                )
+            )
+            return
+        }
+
+        // A display that does not answer DDC is expensive to probe (full
+        // IORegistry walk per display); back off exponentially instead of
+        // retrying every poll.
+        if Date() < ddcRetryAfter {
+            publish(
+                State(
+                    available: false,
+                    value: 0,
+                    muted: false,
+                    backend: .none,
                     deviceName: deviceName
                 )
             )
@@ -182,6 +218,8 @@ final class VolumeController {
 
         if status == 0, maximum > 0 {
             ddcMax = Int(maximum)
+            ddcFailures = 0
+            ddcRetryAfter = .distantPast
             let rawName = String(cString: nameBuffer)
             let name = rawName.isEmpty ? deviceName : rawName
             publish(
@@ -194,6 +232,9 @@ final class VolumeController {
                 )
             )
         } else {
+            ddcFailures = min(ddcFailures + 1, 5)
+            let delay = min(30.0, 3.0 * pow(2.0, Double(ddcFailures - 1)))
+            ddcRetryAfter = Date().addingTimeInterval(delay)
             publish(
                 State(
                     available: false,
@@ -212,6 +253,93 @@ final class VolumeController {
         DispatchQueue.main.async { [weak self] in
             self?.onChange?(state)
         }
+    }
+
+    // MARK: - CoreAudio listeners
+
+    private func installDefaultDeviceListener() {
+        guard defaultDeviceListener == nil else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.poll()
+        }
+        if AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            queue,
+            block
+        ) == noErr {
+            defaultDeviceListener = block
+        }
+    }
+
+    private func removeDefaultDeviceListener() {
+        guard let block = defaultDeviceListener else { return }
+        var address = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectRemovePropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &address,
+            queue,
+            block
+        )
+        defaultDeviceListener = nil
+    }
+
+    private func updateDeviceListeners(for device: AudioDeviceID) {
+        guard device != listenedDevice else { return }
+        // A different output device deserves an immediate DDC attempt.
+        ddcFailures = 0
+        ddcRetryAfter = .distantPast
+        removeDeviceListeners()
+        listenedDevice = device
+        guard device != 0 else { return }
+
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.poll()
+        }
+        var volumeAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var muteAddress = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyMute,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let volumeStatus = AudioObjectAddPropertyListenerBlock(device, &volumeAddress, queue, block)
+        let muteStatus = AudioObjectAddPropertyListenerBlock(device, &muteAddress, queue, block)
+        if volumeStatus == noErr || muteStatus == noErr {
+            deviceListenerBlock = block
+        }
+    }
+
+    private func removeDeviceListeners() {
+        guard listenedDevice != 0 else { return }
+        if let block = deviceListenerBlock {
+            var volumeAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var muteAddress = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyMute,
+                mScope: kAudioDevicePropertyScopeOutput,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(listenedDevice, &volumeAddress, queue, block)
+            AudioObjectRemovePropertyListenerBlock(listenedDevice, &muteAddress, queue, block)
+        }
+        listenedDevice = 0
+        deviceListenerBlock = nil
     }
 
     // MARK: - CoreAudio

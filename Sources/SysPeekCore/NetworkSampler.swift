@@ -22,6 +22,7 @@ public final class NetworkSampler {
         var outputErrors: UInt64
         var isLoopback: Bool
         var isUp: Bool
+        var isVirtual: Bool
     }
 
     private var buffer = [UInt8]()
@@ -56,8 +57,14 @@ public final class NetworkSampler {
             item.outputErrors = interface.outputErrors
             item.isLoopback = interface.isLoopback
             item.isUp = interface.isUp
+            item.isVirtual = interface.isVirtual
 
             if wall > 0, let last = previous[interface.name] {
+                // macOS 27 truncates both byte counters to their low 32 bits
+                // for ad-hoc-signed binaries, so either direction can wrap on
+                // its own. Reconstruct a near-ceiling wrap into a seamless
+                // delta; any other decrease is treated as an interface reset
+                // (delta 0 with a fresh baseline) instead of a multi-GB spike.
                 item.received = Double(Self.wrappingDelta(interface.counters.received, last.received)) / wall
                 item.sent = Double(Self.wrappingDelta(interface.counters.sent, last.sent)) / wall
             }
@@ -69,7 +76,9 @@ public final class NetworkSampler {
 
         // Loopback traffic is excluded from the headline numbers: it is real
         // work, but counting it makes "network usage" double-count local IPC.
-        for item in list where !item.isLoopback {
+        // Virtual/tunnel/bridge interfaces are excluded too: VPN traffic shows
+        // up on both en0 and utun0, and VM traffic on both en0 and vmenet0.
+        for item in list where !item.isLoopback && !item.isVirtual {
             result.received += item.received
             result.sent += item.sent
             result.totalReceived += item.totalReceived
@@ -83,24 +92,41 @@ public final class NetworkSampler {
 
     // MARK: - Parsing
 
+    /// Virtual/tunnel/bridge interfaces whose bytes are already carried by a
+    /// physical interface (or are not real network traffic at all).
+    static func isVirtualInterface(_ name: String) -> Bool {
+        let prefixes = [
+            "utun", "ipsec", "awdl", "llw", "anpi", "bridge", "vmenet",
+            "gif", "stf", "nan", "ap", "pktap", "feth", "vmnet", "tap", "tun",
+        ]
+        return prefixes.contains { name.hasPrefix($0) }
+    }
+
     /// Delta that tolerates a 32-bit wrap.
     ///
-    /// macOS truncates the interface byte counters to 32 bits on the way out of
-    /// the kernel: `ifi_ibytes` for an interface that has moved 17.8 GB reads
-    /// back as 644 MB (the value modulo 2^32). Both `NET_RT_IFLIST2` and
-    /// `getifaddrs` show the truncated value, and the high bits are simply not
-    /// reachable unprivileged — only `netstat` appears to recover them.
+    /// On macOS 27, ad-hoc-signed binaries read both `ifi_ibytes` and
+    /// `ifi_obytes` from `NET_RT_IFLIST2` as their low 32 bits: an interface
+    /// that has moved 17.8 GB reads back as 644 MB (the value modulo 2^32).
+    /// `netstat` (and platform-signed processes) see the full 64-bit values,
+    /// and `getifaddrs` shows the same truncated values as this sysctl.
     ///
     /// That makes *rates* exact (a delta of the low 32 bits is still the true
     /// delta, as long as less than 4 GB moved between two samples) but it means
-    /// a busy interface wraps every few gigabytes. A plain subtraction would go
-    /// negative once per wrap, which `counterDelta` clamps to zero and shows as
-    /// a one-tick stall. Reconstructing the wrap keeps the series continuous.
+    /// both counters wrap every few gigabytes on a busy link. A plain
+    /// subtraction would go negative once per wrap, which `counterDelta` clamps
+    /// to zero and shows as a one-tick stall. Reconstructing the wrap keeps the
+    /// series continuous.
+    ///
+    /// A counter *reset* (interface recreated) also presents as a decrease,
+    /// typically from an arbitrary value to zero. Only treat a decrease as a
+    /// wrap when the old low word was close to the 32-bit ceiling; otherwise
+    /// treat it as a reset and report zero for that tick.
     @inline(__always)
     static func wrappingDelta(_ current: UInt64, _ previous: UInt64) -> UInt64 {
         if current >= previous { return current - previous }
         let low = UInt64(UInt32(truncatingIfNeeded: previous))
         let high = UInt64(UInt32(truncatingIfNeeded: current))
+        guard low >= 0xF000_0000 else { return 0 }
         return (UInt64(UInt32.max) - low) + 1 + high
     }
 
@@ -142,7 +168,8 @@ public final class NetworkSampler {
                                 inputErrors: data.ifi_ierrors,
                                 outputErrors: data.ifi_oerrors,
                                 isLoopback: (flags & IFF_LOOPBACK) != 0,
-                                isUp: (flags & IFF_UP) != 0
+                                isUp: (flags & IFF_UP) != 0,
+                                isVirtual: Self.isVirtualInterface(name)
                             )
                         )
                     }

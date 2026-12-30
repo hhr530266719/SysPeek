@@ -57,6 +57,9 @@ CONTROL_PATH="$HOME/.ssh/syspeek-deploy-%r@%h:%p"
 SSH_OPTS+=(-o ControlMaster=auto -o "ControlPath=$CONTROL_PATH" -o ControlPersist=120)
 
 ssh_do() { ssh "${SSH_OPTS[@]}" "$TARGET" "$@"; }
+# Shell-quote a value for the remote shell; ssh concatenates arguments with
+# spaces, so unquoted paths with spaces or quotes would be split or injected.
+quote_remote() { printf '%q' "$1"; }
 
 echo "==> 目标: $TARGET"
 
@@ -72,8 +75,7 @@ REMOTE_HOME="$(echo "$REMOTE_INFO" | sed -n 's/^home=//p')"
 REMOTE_MAJOR="${REMOTE_OS%%.*}"
 if [ "${REMOTE_MAJOR:-0}" -lt 14 ]; then
     echo "!! 远端 macOS $REMOTE_OS 低于最低要求 14.0" >&2
-    echo "   SysPeek 用的是 SwiftUI MenuBarExtra（macOS 13+）与 macOS 14 SDK 构建。" >&2
-    echo "   需要在远端把 Package.swift 的 platforms 降到 .v13 并重新构建。" >&2
+    echo "   SysPeek 以 macOS 14 SDK 构建（AppKit 菜单栏 App，无 SwiftUI）。" >&2
     exit 1
 fi
 
@@ -120,8 +122,10 @@ tar czf - -C "$ROOT/dist" SysPeek.app syspeek \
 
 # -------------------------------------------------------- 4. atomic install
 echo "==> 安装（原子替换）"
-ssh_do "APP_DEST='$APP_DEST' INSTALL='$INSTALL' bash -s" <<'REMOTE'
+ssh_do "bash -s -- $(quote_remote "$APP_DEST") $(quote_remote "$INSTALL")" <<'REMOTE'
 set -euo pipefail
+APP_DEST="$1"
+INSTALL="$2"
 
 STAGE="$HOME/.syspeek-staging"
 BIN_DIR="$HOME/bin"
@@ -154,9 +158,11 @@ echo "    cli -> $BIN_DIR/syspeek"
 
 if [ "$INSTALL" = "1" ]; then
     # Idempotent: adding the same path twice would create duplicate entries.
-    osascript <<APPLESCRIPT 2>/dev/null || true
+    # The path travels through the environment so AppleScript never has to
+    # parse it as source text.
+    SYSPEEK_APP_DEST="$APP_DEST" osascript <<'APPLESCRIPT' 2>/dev/null || true
 tell application "System Events"
-    set targetPath to "$APP_DEST"
+    set targetPath to system attribute "SYSPEEK_APP_DEST"
     repeat with existing in login items
         if path of existing is targetPath then return "already"
     end repeat
@@ -169,8 +175,9 @@ REMOTE
 
 # --------------------------------------------------------------- 5. verify
 echo "==> 校验"
-ssh_do "APP_DEST='$APP_DEST' bash -s" <<'REMOTE'
+if ! ssh_do "bash -s -- $(quote_remote "$APP_DEST")" <<'REMOTE'
 set -euo pipefail
+APP_DEST="$1"
 
 fail=0
 if codesign --verify --strict "$APP_DEST" 2>/dev/null; then
@@ -188,15 +195,24 @@ else
 fi
 
 echo "    架构: $(lipo -archs "$HOME/bin/syspeek" 2>/dev/null || echo '?')"
-"$HOME/bin/syspeek" -o -C -p
-exit $fail
+if ! "$HOME/bin/syspeek" -o -C -p; then
+    echo "    ✗ syspeek 无法在远端运行" >&2
+    fail=1
+fi
+exit "$fail"
 REMOTE
+then
+    echo "!! 远端校验失败，部署中止" >&2
+    exit 1
+fi
 
 # -------------------------------------------------------------- 6. launch
 echo "==> 启动菜单栏 App"
-ssh_do "open '$APP_DEST'" 2>/dev/null || echo "    (无法在远端启动 GUI，请在本机手动打开)"
+ssh_do "open $(quote_remote "$APP_DEST")" 2>/dev/null || echo "    (无法在远端启动 GUI，请在本机手动打开)"
 sleep 3
-ssh_do 'pgrep -x SysPeekApp >/dev/null && echo "    ✓ 运行中 PID=$(pgrep -x SysPeekApp)" || echo "    ✗ 未启动"'
+if ! ssh_do 'pgrep -x SysPeekApp >/dev/null'; then
+    echo "    ✗ 未在远端发现运行中的 SysPeekApp（可能没有图形会话）" >&2
+fi
 
 cat <<EOF
 

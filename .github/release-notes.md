@@ -4,7 +4,7 @@
 
 - CPU（区分 P 核 / E 核）、内存（活动监视器与 top 两套口径）、GPU、媒体引擎硬解状态、磁盘、网络、电池、温度 / 风扇
 - 进程 Top 榜：CPU / 内存 / 磁盘 / 能耗 / 唤醒
-- 44 项测试，以及一套与 macOS 自带工具（vm_stat / top / footprint / iostat / netstat / ioreg / pmset）的精度交叉验证
+- 57 项测试，以及一套与 macOS 自带工具（vm_stat / top / footprint / iostat / netstat / ioreg / pmset）的精度交叉验证
 
 ### 下载
 

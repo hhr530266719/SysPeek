@@ -41,7 +41,7 @@ final class MonitorModel {
 
     var sort: ProcessSort = .cpu {
         didSet {
-            guard sort != oldValue else { return }
+            guard sort != oldValue, isExpanded else { return }
             engine.updateScope { $0.processSort = self.sort }
             engine.sampleNowAsync()
         }
@@ -56,7 +56,7 @@ final class MonitorModel {
 
     var topCount: Int = 8 {
         didSet {
-            guard topCount != oldValue else { return }
+            guard topCount != oldValue, isExpanded else { return }
             engine.updateScope { $0.topProcessCount = self.topCount }
             engine.sampleNowAsync()
         }
@@ -84,7 +84,7 @@ final class MonitorModel {
         configuration.leeway = Self.collapsedLeeway
         // Start collapsed: the menu bar title only needs CPU, memory, network
         // and disk rates.
-        configuration.scope = Self.scope(expanded: false)
+        configuration.scope = Self.scope(expanded: false, sort: .cpu, topCount: 8)
         configuration.historyCapacity = 120
         // Temperature moves slowly; a 5 s cadence trims HID IPC cost while the
         // popover is open without changing what the user perceives.
@@ -111,51 +111,31 @@ final class MonitorModel {
     static func title(for snapshot: Snapshot) -> String {
         let cpu = Int((snapshot.cpu.usage * 100).rounded())
         let memory = Int((snapshot.memory.usedFraction * 100).rounded())
-        let down = compactRate(snapshot.network.received)
-        let up = compactRate(snapshot.network.sent)
-        let read = compactRate(snapshot.disk.readBytesPerSecond)
-        let write = compactRate(snapshot.disk.writeBytesPerSecond)
+        let down = Format.shortRate(snapshot.network.received)
+        let up = Format.shortRate(snapshot.network.sent)
+        let read = Format.shortRate(snapshot.disk.readBytesPerSecond)
+        let write = Format.shortRate(snapshot.disk.writeBytesPerSecond)
         // Three parts, rendered into a two-row template image by the status
         // item: CPU and memory as two labelled rows on the left, network and
-        // disk on the right.
+        // disk on the right. Rates use the shared ≤4-character formatter so
+        // the fixed-width status item never jitters.
         return "\(cpu)/\(memory)\n↓\(down) ↑\(up)\nR\(read) W\(write)"
     }
 
-    /// Menu-bar rate formatter with at most four characters (e.g. 0, 512B,
-    /// 2.2M, 77K, 999K). The status item reserves a fixed-width field for
-    /// every rate, so the menu bar never jitters between 2 and 3 digits.
-    private static func compactRate(_ bytesPerSecond: Double) -> String {
-        guard bytesPerSecond >= 1 else { return "0" }
-        let units = ["B", "K", "M", "G", "T"]
-        var scaled = bytesPerSecond
-        var index = 0
-        while scaled >= 1024, index < units.count - 1 {
-            scaled /= 1024
-            index += 1
-        }
-        if index == 0 {
-            if scaled >= 999.5, units.count > 1 {
-                scaled /= 1024
-                index = 1
-            } else {
-                return "\(Int(scaled.rounded()))B"
-            }
-        }
-        if scaled >= 999.5, index < units.count - 1 {
-            scaled /= 1024
-            index += 1
-        }
-        let decimals = scaled < 9.95 ? 1 : 0
-        return String(format: "%.\(decimals)f%@", scaled, units[index])
-    }
     func start() {
-        // One throwaway pass so the first visible numbers are rates, not zeros,
-        // then let the user see something immediately rather than after a tick.
-        engine.prime()
+        // Baseline pass runs on the engine queue so the main thread is not
+        // blocked during launch. The first published snapshot arrives at
+        // ~0.4 s with real rates; the status item shows only its icon until then.
+        engine.primeAsync()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
             self?.engine.sampleNowAsync()
         }
         engine.start()
+    }
+
+    /// Stops the sampling timer when the app is terminating.
+    func stop() {
+        engine.stop()
     }
 
     /// Receives every published snapshot on the main actor.
@@ -199,20 +179,21 @@ final class MonitorModel {
         guard expanded != isExpanded else { return }
         isExpanded = expanded
 
-        let scope = Self.scope(expanded: expanded)
+        let scope = Self.scope(expanded: expanded, sort: sort, topCount: topCount)
         engine.updateScope { current in current = scope }
         if expanded {
             engine.updateInterval(interval, leeway: min(0.25, interval / 4))
-            // One synchronous pass (a few milliseconds) so the first paint has
-            // every section and can be sized to fit before it is shown, instead
-            // of resizing on every tick afterwards.
-            _ = engine.sampleNow()
+            // Paint the latest known snapshot immediately, then let the first
+            // full sample arrive on the engine queue: no main-thread stall
+            // while the popover opens. The process/per-core baselines kept
+            // while collapsed make that first sample accurate.
             refresh()
+            engine.sampleNowAsync()
         } else {
             engine.updateInterval(Self.collapsedInterval, leeway: Self.collapsedLeeway)
             // Catch the menu bar up with the latest numbers right away instead
             // of waiting for the next collapsed tick.
-            let title = Self.title(for: render.snapshot)
+            let title = Self.title(for: engine.latest)
             if title != lastTitle {
                 lastTitle = title
                 lastTitleUpdate = Date()
@@ -221,7 +202,7 @@ final class MonitorModel {
         }
     }
 
-    private static func scope(expanded: Bool) -> SamplingScope {
+    private static func scope(expanded: Bool, sort: ProcessSort, topCount: Int) -> SamplingScope {
         var scope = SamplingScope()
         scope.processes = expanded
         scope.processDetails = expanded
@@ -234,7 +215,13 @@ final class MonitorModel {
         scope.gpu = expanded
         scope.thermal = expanded
         scope.media = expanded
-        scope.topProcessCount = expanded ? 8 : 0
+        scope.topProcessCount = expanded ? topCount : 0
+        scope.processSort = sort
+        // While collapsed, keep lightweight baselines for processes and
+        // per-core ticks so expanding starts from real rates instead of a
+        // first frame of zeros or a stale since-boot average.
+        scope.processBaseline = !expanded
+        scope.perCoreBaseline = !expanded
         return scope
     }
 
@@ -246,6 +233,10 @@ final class MonitorModel {
     func quit() {
         engine.stop()
         NSApplication.shared.terminate(nil)
+    }
+
+    deinit {
+        engine.stop()
     }
 
     func openActivityMonitor() {

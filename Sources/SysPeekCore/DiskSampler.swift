@@ -18,6 +18,7 @@ public final class DiskSampler {
     }
 
     private var handles = [io_registry_entry_t]()
+    private var lastHandleIDs: [UInt64] = []
     private var previousIO: IOCounters?
     private var lastTimestamp: UInt64 = 0
     private var ticksSinceRescan = 0
@@ -78,9 +79,14 @@ public final class DiskSampler {
             guard !fileSystem.isEmpty else { continue }
             if fileSystem == "devfs" || fileSystem == "autofs" || fileSystem == "map" { continue }
 
+            // Only user-browsable local volumes: this drops the sealed system
+            // volume, `/System/Volumes/*`, `/Volumes/Recovery`, the App's own
+            // nullfs wrapper mounts and network shares (nfs/smbfs/afp).
+            let flags = entry.f_flags
+            if flags & UInt32(MNT_DONTBROWSE) != 0 { continue }
+            if flags & UInt32(MNT_LOCAL) == 0 { continue }
+
             let mountPoint = string(from: entry.f_mntonname)
-            // The sealed system volume and the synthetic firmlink mounts would
-            // otherwise show up three times for the same physical disk.
             if mountPoint.hasPrefix("/System/Volumes/") && mountPoint != "/System/Volumes/Data" { continue }
             guard entry.f_blocks > 0 else { continue }
 
@@ -153,10 +159,24 @@ public final class DiskSampler {
         }
         defer { IOObjectRelease(iterator) }
 
+        var ids = [UInt64]()
         var entry = IOIteratorNext(iterator)
         while entry != 0 {
             handles.append(entry)
+            var registryID: UInt64 = 0
+            if IORegistryEntryGetRegistryEntryID(entry, &registryID) == KERN_SUCCESS {
+                ids.append(registryID)
+            }
             entry = IOIteratorNext(iterator)
+        }
+
+        // A drive was added or removed: the old sum no longer describes the
+        // same set of counters, so rebuild the baseline instead of attributing
+        // a new disk's lifetime totals to one sampling interval.
+        ids.sort()
+        if ids != lastHandleIDs {
+            lastHandleIDs = ids
+            previousIO = nil
         }
     }
 

@@ -38,7 +38,12 @@ if [ "$UNIVERSAL" = "1" ]; then
 fi
 
 APP_NAME="SysPeek"
-VERSION="1.0.0"
+VERSION_FILE="$ROOT/Sources/SysPeekCore/Version.swift"
+VERSION="$(sed -n 's/^.*static let string = "\([^"]*\)".*$/\1/p' "$VERSION_FILE" | head -n 1)"
+if [ -z "$VERSION" ]; then
+    echo "!! cannot read version from $VERSION_FILE" >&2
+    exit 1
+fi
 BUNDLE_ID="com.syspeek.app"
 DIST="$ROOT/dist"
 APP="$DIST/$APP_NAME.app"

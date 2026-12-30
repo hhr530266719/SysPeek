@@ -62,6 +62,31 @@ final class CounterMathTests: XCTestCase {
         XCTAssertEqual(clamp01(2), 1)
         XCTAssertEqual(clamp01(.nan), 0)
     }
+
+    func testWrappingTickDeltaUsesUInt32WrappingArithmetic() {
+        XCTAssertEqual(wrappingTickDelta(105, 100), 5)
+        XCTAssertEqual(wrappingTickDelta(4, UInt32.max - 5), 10)
+        XCTAssertEqual(wrappingTickDelta(0, UInt32.max), 1)
+    }
+
+    func testWrappingDeltaTreatsSmallDecreaseAsReset() {
+        XCTAssertEqual(NetworkSampler.wrappingDelta(1000, 5000), 0)
+    }
+
+    func testMemoryPressureSeverity() {
+        XCTAssertEqual(Gauge.severity(forMemory: .normal), .good)
+        XCTAssertEqual(Gauge.severity(forMemory: .warning), .high)
+        XCTAssertEqual(Gauge.severity(forMemory: .critical), .critical)
+        XCTAssertEqual(Gauge.severity(forMemory: .unknown), .good)
+    }
+
+    func testGPUPercentNormalisation() {
+        XCTAssertEqual(GPUSampler.normalizePercent(71), 0.71, accuracy: 1e-9)
+        XCTAssertEqual(GPUSampler.normalizePercent(100), 1.0, accuracy: 1e-9)
+        XCTAssertEqual(GPUSampler.normalizePercent(250), 1.0, accuracy: 1e-9)
+        XCTAssertEqual(GPUSampler.normalizePercent(-5), 0.0, accuracy: 1e-9)
+        XCTAssertEqual(GPUSampler.normalizePercent(.nan), 0.0, accuracy: 1e-9)
+    }
 }
 
 final class FormatTests: XCTestCase {
@@ -100,7 +125,40 @@ final class FormatTests: XCTestCase {
         XCTAssertEqual(Format.minutes(nil), "—")
         XCTAssertEqual(Format.minutes(0), "—")
         XCTAssertEqual(Format.minutes(45), "45 分钟")
-        XCTAssertEqual(Format.minutes(90), "1:30")
+        XCTAssertEqual(Format.minutes(90), "1 小时 30 分")
+    }
+
+    func testBytesPromoteUnitAfterRounding() {
+        XCTAssertEqual(Format.bytes(UInt64(1024 * 1024 - 1)), "1.0 MB")
+        XCTAssertEqual(Format.bytes(99.96 * 1024), "100 KB")
+        XCTAssertEqual(Format.bytes(UInt64(1023)), "1023 B")
+        XCTAssertEqual(Format.bytes(Double.nan), "0 B")
+        XCTAssertEqual(Format.bytes(Double.infinity), "0 B")
+    }
+
+    func testShortRateBoundaries() {
+        XCTAssertEqual(Format.shortRate(999.4), "999B")
+        XCTAssertEqual(Format.shortRate(999.5), "1.0K")
+        XCTAssertEqual(Format.shortRate(999.4 * 1024), "999K")
+        XCTAssertEqual(Format.shortRate(999.6 * 1024), "1.0M")
+        XCTAssertEqual(Format.shortRate(1023.4 * 1024), "1.0M")
+        XCTAssertEqual(Format.shortRate(999.6 * 1024 * 1024), "1.0G")
+        XCTAssertEqual(Format.shortRate(999.6 * 1024 * 1024 * 1024), "1.0T")
+        XCTAssertEqual(Format.shortRate(999.6 * 1024 * 1024 * 1024 * 1024), "1.0P")
+        XCTAssertEqual(Format.shortRate(1024 * 1024 * 1024), "1.0G")
+        XCTAssertEqual(Format.shortRate(.nan), "0")
+        XCTAssertEqual(Format.shortRate(.infinity), "0")
+    }
+
+    func testNonFiniteAndDegenerateInputs() {
+        XCTAssertEqual(Format.percent(.nan), "—")
+        XCTAssertEqual(Format.watts(.infinity), "—")
+        XCTAssertEqual(Format.celsius(.nan), "—")
+        XCTAssertEqual(Format.celsius(nil), "—")
+        XCTAssertEqual(Format.rate(.nan), "0 B/s")
+        XCTAssertEqual(Format.uptime(.nan), "—")
+        XCTAssertEqual(Format.uptime(-1), "—")
+        XCTAssertEqual(Format.bar(0.5, width: 0), "")
     }
 
     func testUptimeFormatting() {
@@ -144,6 +202,22 @@ final class SMCDecodeTests: XCTestCase {
         XCTAssertNil(SMCClient.decode(type: "zzzz", bytes: [1, 2, 3, 4]))
         XCTAssertNil(SMCClient.decode(type: "sp78", bytes: [0x30]))
         XCTAssertNil(SMCClient.decode(type: "flt ", bytes: [0x00]))
+    }
+
+    func testSigned16IsSigned() {
+        XCTAssertEqual(SMCClient.decode(type: "si16", bytes: [0xFF, 0xF6]), -10)
+        XCTAssertEqual(SMCClient.decode(type: "si16", bytes: [0x00, 0x0A]), 10)
+        XCTAssertNil(SMCClient.decode(type: "si16", bytes: [0x01]))
+    }
+}
+
+final class ThermalSamplingTests: XCTestCase {
+    func testStridedSamplesIncludeEndpoints() {
+        let items = Array(0..<100)
+        XCTAssertEqual(HIDTemperatureReader.strided(items, limit: 4), [0, 33, 66, 99])
+        XCTAssertEqual(HIDTemperatureReader.strided(items, limit: 1), [50])
+        XCTAssertEqual(HIDTemperatureReader.strided([1, 2, 3], limit: 5), [1, 2, 3])
+        XCTAssertEqual(HIDTemperatureReader.strided(items, limit: 0), items)
     }
 }
 
@@ -382,25 +456,100 @@ final class MediaEngineTests: XCTestCase {
         XCTAssertFalse(SamplingScope.minimal.media)
         XCTAssertTrue(SamplingScope.full.media)
     }
+
+    func testBaselineFlagsDefaultOff() {
+        let scope = SamplingScope()
+        XCTAssertFalse(scope.processBaseline)
+        XCTAssertFalse(scope.perCoreBaseline)
+        var custom = scope
+        custom.processBaseline = true
+        custom.perCoreBaseline = true
+        XCTAssertTrue(custom.processBaseline)
+        XCTAssertTrue(custom.perCoreBaseline)
+    }
+}
+
+final class EngineConfigurationTests: XCTestCase {
+    func testConfigurationClampsInvalidIntervals() {
+        var configuration = MonitorEngine.Configuration()
+        configuration.interval = 0
+        XCTAssertEqual(MonitorEngine(configuration: configuration).configuration.interval, 0.05, accuracy: 1e-9)
+        configuration.interval = -3
+        XCTAssertEqual(MonitorEngine(configuration: configuration).configuration.interval, 0.05, accuracy: 1e-9)
+        configuration.interval = .nan
+        XCTAssertEqual(MonitorEngine(configuration: configuration).configuration.interval, 1.0, accuracy: 1e-9)
+        configuration.interval = .infinity
+        XCTAssertEqual(MonitorEngine(configuration: configuration).configuration.interval, 1.0, accuracy: 1e-9)
+        configuration.leeway = -1
+        XCTAssertEqual(MonitorEngine(configuration: configuration).configuration.leeway, 0.1, accuracy: 1e-9)
+    }
+
+    func testOnUpdateCanReenterEngineWithoutDeadlock() {
+        var configuration = MonitorEngine.Configuration()
+        configuration.scope = .minimal
+        let engine = MonitorEngine(configuration: configuration)
+        let lock = NSLock()
+        var calls = 0
+        var didReenter = false
+        engine.onUpdate = { _ in
+            lock.lock()
+            calls += 1
+            let shouldReenter = !didReenter
+            if shouldReenter { didReenter = true }
+            lock.unlock()
+            if shouldReenter {
+                // Must not trap on the serial queue or deadlock on the lock.
+                _ = engine.sampleNow()
+            }
+        }
+        _ = engine.sampleNow()
+        lock.lock()
+        let observed = calls
+        lock.unlock()
+        XCTAssertEqual(observed, 2)
+
+        // updateScope's closure runs outside the engine lock, so reading state
+        // from inside it must not deadlock either.
+        engine.updateScope { scope in
+            scope.perCore = true
+            _ = engine.scope
+        }
+        XCTAssertTrue(engine.scope.perCore)
+    }
+
+    func testHistoryTimestampsStayParallel() {
+        var configuration = MonitorEngine.Configuration()
+        configuration.scope = .minimal
+        configuration.historyCapacity = 2
+        let engine = MonitorEngine(configuration: configuration)
+        for _ in 0..<3 {
+            _ = engine.sampleNow()
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        let history = engine.history
+        XCTAssertEqual(history.cpu.count, 2)
+        XCTAssertEqual(history.timestamps.count, 2)
+        XCTAssertEqual(history.memory.count, 2)
+        XCTAssertEqual(history.networkDown.count, 2)
+    }
 }
 
 final class EngineIntegrationTests: XCTestCase {
     /// These tests drive the real samplers against whatever machine they run
-    /// on. GitHub's hosted macOS runners are virtual machines: they have no
-    /// SMC/HID sensors, no battery, and their media-engine counters behave
-    /// differently -- a SIGSEGV has been observed in this suite there while it
-    /// passes on physical Apple Silicon. They stay enabled locally and on real
-    /// hardware; CI runs the portable tests instead.
-    override func setUpWithError() throws {
-        try XCTSkipIf(ProcessInfo.processInfo.environment["CI"] != nil,
-                      "Hardware integration tests are skipped on CI runners")
-    }
-
+    /// on. Virtualised CI runners lack real SMC/HID sensors and IOReport
+    /// channels, so the CI run disables only those two hardware-backed modules
+    /// while still exercising CPU, memory, disk, network and process sampling.
+    ///
     /// A full pass over a real machine: every sampler runs at least once, and
     /// the delta-based metrics have a baseline to divide by.
     func testSamplePassPopulatesEverySection() {
         var configuration = MonitorEngine.Configuration()
-        configuration.scope = .full
+        var scope = SamplingScope.full
+        if ProcessInfo.processInfo.environment["CI"] != nil {
+            scope.thermal = false
+            scope.media = false
+        }
+        configuration.scope = scope
         configuration.interval = 0.5
 
         let engine = MonitorEngine(configuration: configuration)

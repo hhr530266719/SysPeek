@@ -15,7 +15,7 @@ CPU   [███░░░░░░░░░░░░░]  21.7%   用户 14.8%  
 GPU   [██░░░░░░░░░░░░░░]  13.0%   显存 200 MB   渲染器 1%
 网络  ↓    5.4 KB/s   ↑   10.8 KB/s   en0 ↓5.4K/s ↑10.8K/s
 磁盘  R    130 KB/s   W       0 B/s   Macintosh HD 95.9 GB 可用 / 228 GB (58%)
-电池  88%  使用电池  -9.9 W   剩余 7:17   循环 215 次   健康 85.2%   36.6°C
+电池  88%  使用电池  -9.9 W   剩余 7 小时 17 分   循环 215 次   健康 85.2%   36.6°C
 温度  CPU 56.5°C   GPU 45.2°C   风扇 1189 RPM   热压力 正常
 进程  465 个 · 可采样 289 · 按 CPU 排序 · 显示前 8
   PID       CPU%     内存          磁盘 读/写    能耗  唤醒/s  名称
@@ -47,7 +47,7 @@ SysPeek/
 │   ├── CDDC/                      外接显示器 DDC/CI 音量传输（源自 m1ddc，MIT）
 │   └── SysPeekApp/                菜单栏 App（AppKit NSStatusItem + 自绘 Popover 面板，无 SwiftUI）
 ├── Assets/                     AppIcon.png（1024 源图）+ AppIcon.icns（打包用）
-├── Tests/SysPeekCoreTests/     25 项单元 + 集成测试
+├── Tests/SysPeekCoreTests/     57 项单元 + 集成测试（含真实硬件集成测试，CI 上仅关闭 SMC/IOReport 两项）
 └── scripts/build-app.sh        构建并打包 .app（自动带上 AppIcon）
 ```
 
@@ -78,29 +78,35 @@ swift test
 
 ```
 采样:
-  -i, --interval <秒>   采样间隔 (默认 1.0)
-  -n, --count <次>      采样指定次数后退出
-  -o, --once            只输出一次
-  -w, --watch           持续输出
-      --warmup <秒>     首次采样前的预热时间 (默认 0.35)
+  -i, --interval <秒>   采样间隔, 0.05~86400 (默认 1.0)
+  -n, --count <次>      采样指定次数后退出 (与 -o/-w 互斥)
+  -o, --once            只输出一次 (与 -n/-w 互斥)
+  -w, --watch           持续输出, 管道/重定向中同样持续 (与 -n/-o 互斥)
+      --warmup <秒>     首次采样前的预热时间, 0~60, 可被 Ctrl-C 中断 (默认 0.35)
 
 进程:
   -t, --top <n>         进程榜条数, 0 表示全部 (默认 8)
-  -s, --sort <键>       cpu | memory | disk | energy | wakeups | pid | name
+  -s, --sort <键>       cpu | memory | disk | energy | wakeups | pid | name (默认 cpu)
+      --no-processes    不采集进程
 
 模块开关:
-      --no-processes --no-network --no-disk --no-battery --no-thermal --no-gpu
+      --no-network --no-disk --no-battery --no-thermal --no-gpu --no-media
 
 输出:
   -c, --cores           显示每核心占用
   -j, --json            输出 JSON (持续模式下为 JSON Lines)
   -C, --compact         单行紧凑输出
-  -p, --plain           纯文本, 无 ANSI 颜色与光标重绘
+  -p, --plain           纯文本, 不使用 ANSI 颜色与光标重绘 (NO_COLOR 同效)
       --smc             打印 SMC 键诊断（排查风扇/温度不可用）
       --sensors         列出全部 HID 温度传感器及其归属角色
+  -h, --help            显示本帮助
+  -v, --version         显示版本
 ```
 
 未指定 `-n` / `-o` / `-w` 时：**终端里持续刷新，管道里只输出一次**（`syspeek | cat` 不会刷屏）。
+显式指定 `-w` 时在管道/重定向中也持续输出（JSON Lines 逐行写出，下游关闭即正常退出）；
+`-n` / `-o` / `-w` 互斥，同时给出会报参数错误。TTY 下实时刷新使用备用屏幕缓冲，退出后还原终端；
+支持 `NO_COLOR` 环境变量禁用 ANSI 颜色；SIGINT/SIGTERM 以 `128+信号值`（130/143）退出。
 
 ```bash
 syspeek -o -j | jq .memory.usedFraction      # 脚本集成
@@ -156,7 +162,8 @@ macOS 27 每次 `NSStatusItem` 标题更新约 10–15 ms，走 MenuBarAgent XPC
 - **温度读得慢是刻意的，而且要限流。** `IOHIDServiceClientCopyEvent` 是一次约 1 ms 的 IPC 往返，系统会发布 40~60 个温度服务，全读一遍要 52 ms。所以：按 3 秒刷新并缓存（温度是秒级信号），按角色过滤到有意义的几类，并且**每个角色最多轮询 6 个** —— 同一封装内的 die 传感器彼此只差约 1 °C，而 SysPeek 上报的是最大值，把 M5 上全部 24 个都读一遍只会多花 17 ms、结果差不到 1 °C。热压力是廉价的进程内读取，仍然每次都刷新。
 - **`os_unfair_lock` 而非自旋锁。** 竞争时把线程直接交给内核，而不是空转烧核——对一个专门用来观察功耗的工具来说，这一点尤其重要。
 - **定时器带 leeway。** 内核可以把我们的唤醒与其它唤醒合并，而不是为我们单独唤醒 CPU。`MonitorEngine.Configuration.leeway` 就是这个参数。
-- **菜单栏和面板全部用 AppKit，不链接 SwiftUI。** 状态栏只用一个 `NSStatusItem`，标题仅在文字变化时写入，面板打开时最多每 3 秒刷新一次（macOS 27 单次状态栏更新约 10–15 ms，成本高于采样本身）。面板是一个自绘的 `PopoverView`：用量条、迷你曲线、核心柱状图、文字直接画进 `layer`；只有排序/刷新间隔两个 `NSPopUpButton` 和活动监视器/退出两个 `NSButton` 是子视图。面板用按需创建、关闭即释放的 borderless `NSPanel`；应用不再初始化 SwiftUI/Combine，刚启动 15 MB，关闭面板后回到 ~23 MB（SwiftUI 版本关闭后仍保持 ~46–51 MB）。macOS 27 上避免 `nonactivatingPanel`，它会把可见窗口推入额外的 GPU 合成路径，多出 ~50 MB。
+- **菜单栏和面板全部用 AppKit，不链接 SwiftUI。** 状态栏只用一个 `NSStatusItem`，标题仅在文字变化时写入；收起态每 3 秒采样一次，展开后按用户间隔采样但标题最多每秒更新一次（macOS 27 单次状态栏更新约 10–15 ms，成本高于采样本身）。面板是一个自绘的 `PopoverView`：用量条、迷你曲线、核心柱状图、文字直接画进 `layer`；只有排序/刷新间隔两个 `NSPopUpButton`、活动监视器/退出/静音按钮与音量滑块是子视图。
+- **启动与展开不阻塞主线程。** `MediaEngineSampler`（IOReport 全通道枚举 ~40–60 ms）与 `ThermalSampler`（SMC/HID）按作用域惰性创建；启动基线在引擎队列异步建立；打开面板先显示已有快照，再异步补采全量数据。收起态同时维护进程与每核心 tick 的轻量基线，展开首帧即是真实速率而不是 0。面板用按需创建、关闭即释放的 borderless `NSPanel`；应用不再初始化 SwiftUI/Combine，刚启动 15 MB，关闭面板后回到 ~23 MB（SwiftUI 版本关闭后仍保持 ~46–51 MB）。macOS 27 上避免 `nonactivatingPanel`，它会把可见窗口推入额外的 GPU 合成路径，多出 ~50 MB。
 - **媒体引擎计数器的退避。** M5 上 `PMP / Energy` 只有 `events` 通道、`AVD` 通道订阅成功但永不出现在样本里，而 `IOReportCreateSamples` 即使只订阅 5 个通道也要 ~10 ms/次。确认"既没有可用 `mJ` 能量通道、连续两次 delta 也没有解码通道"后，采样器进入 60 秒休眠，只保留 `available=true, decoderReporting=false`（UI 仍如实显示"不可读"），不再每 2 秒付这 10 ms。M1 上首个 delta 就能看到解码通道（即使空闲也报 0），不会触发退避。
 
 ---
@@ -193,17 +200,19 @@ SysPeek 的做法是**如实报告**：完整采集所有有权限的进程，�
 `sudo syspeek` 即可解锁全部进程。UI 里显示为 `可采样 289/465`，
 `processCount = processReadableCount + processRestrictedCount` 是恒等式，有测试保证。
 
-### 限制 2：网络接收字节被内核截断到 32 位
+### 限制 2：网络字节计数器被内核截断到 32 位
 
-macOS 在 `if_data64.ifi_ibytes` 里返回的是**低 32 位**：
-一台已接收 17.8 GB 的机器读回来是 644 MB（17,822,115,415 mod 2³² = 642,246,231）。
-`NET_RT_IFLIST2` 和 `getifaddrs` 都是这个值——注意同一结构体里的 `ifi_obytes` 却是完整的，
-所以这不是解析偏移问题。`netstat` 既非 setuid 也无 entitlements，却能显示完整值，
-其数据来源未能确定。
+在 macOS 27 上，ad-hoc 签名的二进制通过 `NET_RT_IFLIST2` 读到的 `if_data64.ifi_ibytes`
+和 `ifi_obytes` **都是低 32 位**：一台已接收 17.8 GB 的机器读回来是 644 MB
+（17,822,115,415 mod 2³² = 642,246,231）；已发送 11.7 GB 的 en0 读回 3.1 GB
+（11,728,796,474 mod 2³² = 3,138,861,882）。`netstat` 与平台签名的进程能看到完整
+64 位值，`getifaddrs` 同样只给截断值——所以这不是解析偏移问题。
 
 对**速率**没有影响（低 32 位的增量仍是真实增量，只要两次采样间流动量小于 4 GB），
-但计数器每几个 GB 会回绕一次。`NetworkSampler.wrappingDelta` 会重建回绕，
-避免每个回绕点出现一个归零的采样——有测试覆盖。
+但接收和发送计数器各自每 4 GB 回绕一次。`NetworkSampler.wrappingDelta` 仅在旧值接近
+32 位上限（≥ 0xF000_0000）且新值跌回低处时按回绕重建；其余下降视为接口复位
+（睡眠唤醒、USB 网卡重枚举、VPN 重连），本帧速率记 0 并重建基线，不再产生 4 GB/s
+假尖峰——有测试覆盖。
 
 ### 限制 3：温度传感器命名随 SoC 世代变化
 
@@ -298,7 +307,7 @@ configuration.interval = 1.0
 configuration.scope = .standard          // 或 .minimal / .full
 
 let engine = MonitorEngine(configuration: configuration)
-engine.prime()                            // 建立增量基线
+engine.prime()                            // 建立增量基线（或 primeAsync() 不阻塞调用线程）
 Thread.sleep(forTimeInterval: 0.4)
 
 let snapshot = engine.sampleNow()

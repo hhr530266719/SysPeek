@@ -51,12 +51,12 @@ static void parseEDID(AVServiceInfos *infos) {
         (char)('A' - 1 + (mfg & 0x1f)),
         '\0',
     };
-    infos->manufacturer = [NSString stringWithUTF8String:id];
+    infos->manufacturer = [[NSString stringWithUTF8String:id] retain];
     infos->vendor = mfg;
     infos->model = (UInt32)(e[10] | (e[11] << 8));
     infos->serial = (UInt32)(e[12] | (e[13] << 8) | (e[14] << 16) | ((UInt32)e[15] << 24));
-    infos->productName = edidDescriptorString(e, 0xFC);
-    infos->alphNumSerial = edidDescriptorString(e, 0xFF);
+    infos->productName = [edidDescriptorString(e, 0xFC) retain];
+    infos->alphNumSerial = [edidDescriptorString(e, 0xFF) retain];
 }
 
 // -- IORegistry
@@ -123,6 +123,18 @@ void releaseAVServiceInfos(AVServiceInfos *infos, int count) {
             IOObjectRelease(infos[i].proxy);
             infos[i].proxy = MACH_PORT_NULL;
         }
+        if (infos[i].manufacturer != nil) {
+            [infos[i].manufacturer release];
+            infos[i].manufacturer = nil;
+        }
+        if (infos[i].productName != nil) {
+            [infos[i].productName release];
+            infos[i].productName = nil;
+        }
+        if (infos[i].alphNumSerial != nil) {
+            [infos[i].alphNumSerial release];
+            infos[i].alphNumSerial = nil;
+        }
     }
 }
 
@@ -176,10 +188,11 @@ DDCTransport getAVServiceDDCTransport(AVServiceInfos *infos) {
 
 void fillDisplayInfosFromAVService(DisplayInfos *display, AVServiceInfos *infos) {
     memset(display, 0, sizeof(*display));
+    display->adapter = MACH_PORT_NULL;
     display->id = infos->displayID;
-    display->productName = infos->productName ?: @"Unknown Display";
-    display->manufacturer = infos->manufacturer;
-    display->alphNumSerial = infos->alphNumSerial;
+    display->productName = [infos->productName ?: @"Unknown Display" copy];
+    display->manufacturer = [infos->manufacturer copy];
+    display->alphNumSerial = [infos->alphNumSerial copy];
     display->vendor = infos->vendor;
     display->model = infos->model;
     display->serial = infos->serial;

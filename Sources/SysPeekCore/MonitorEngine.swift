@@ -10,9 +10,7 @@ import Foundation
 /// * The published snapshot is swapped under an `os_unfair_lock`, which readers
 ///   hold for the duration of a struct copy — nanoseconds.
 /// * The timer requests a `leeway`, so the kernel is free to coalesce our wakeup
-///   with others instead of waking the CPU on our behalf. On a laptop that is
-///   the difference between "monitoring costs nothing" and "monitoring costs a
-///   few percent of battery per hour".
+///   with others instead of waking the CPU on our behalf.
 public final class MonitorEngine: @unchecked Sendable {
     public struct Configuration: Sendable {
         public var interval: TimeInterval = 1.0
@@ -35,10 +33,9 @@ public final class MonitorEngine: @unchecked Sendable {
         public var cpu: [Double] = []
         public var memory: [Double] = []
         public var networkDown: [Double] = []
-        public var networkUp: [Double] = []
-        public var diskRead: [Double] = []
-        public var diskWrite: [Double] = []
-        public var gpu: [Double] = []
+        /// Sample timestamps parallel to every series above, so sparklines can
+        /// keep a true time axis across interval changes.
+        public var timestamps: [Date] = []
 
         public init() {}
     }
@@ -62,11 +59,23 @@ public final class MonitorEngine: @unchecked Sendable {
     private let networkSampler = NetworkSampler()
     private let diskSampler = DiskSampler()
     private let batterySampler = BatterySampler()
-    private let thermalSampler = ThermalSampler()
     private let gpuSampler = GPUSampler()
-    private let mediaSampler = MediaEngineSampler()
+    // The media and thermal samplers are expensive to construct (IOReport
+    // channel enumeration, AppleSMC, IOHID client), so they are created only
+    // when a snapshot actually needs them.
+    private lazy var thermalSampler: ThermalSampler = {
+        let sampler = ThermalSampler()
+        sampler.refreshInterval = configuration.thermalRefreshInterval
+        return sampler
+    }()
+    private lazy var mediaSampler: MediaEngineSampler = {
+        let sampler = MediaEngineSampler()
+        sampler.refreshInterval = configuration.mediaRefreshInterval
+        return sampler
+    }()
 
     private let queue = DispatchQueue(label: "com.syspeek.engine", qos: .utility)
+    private let queueKey = DispatchSpecificKey<Bool>()
     private let lock = UnfairLock()
 
     private var timer: DispatchSourceTimer?
@@ -76,43 +85,49 @@ public final class MonitorEngine: @unchecked Sendable {
     private var lockLatest = Snapshot()
     private var lockHistory = History()
     private var lockStatistics = Statistics()
+    private var storedConfiguration: Configuration
+    private var _onUpdate: ((Snapshot) -> Void)?
 
     private var cpuHistory: RingBuffer<Double>
     private var memoryHistory: RingBuffer<Double>
     private var networkDownHistory: RingBuffer<Double>
-    private var networkUpHistory: RingBuffer<Double>
-    private var diskReadHistory: RingBuffer<Double>
-    private var diskWriteHistory: RingBuffer<Double>
-    private var gpuHistory: RingBuffer<Double>
+    private var timestampHistory: RingBuffer<Double>
 
-    private let bootDate: Date
     private let systemInfo: SystemInfo
     private var durationAccumulator: Double = 0
 
-    /// Invoked on the engine queue after every tick.
-    public var onUpdate: ((Snapshot) -> Void)?
+    /// Invoked on the engine queue after every tick. Assigning or clearing it
+    /// from another thread is synchronized.
+    public var onUpdate: ((Snapshot) -> Void)? {
+        get { lock.withLock { _onUpdate } }
+        set { lock.withLock { _onUpdate = newValue } }
+    }
 
     public init(configuration: Configuration = Configuration()) {
-        lockScope = configuration.scope
-        let capacity = max(2, configuration.historyCapacity)
+        var normalized = configuration
+        if !normalized.interval.isFinite {
+            normalized.interval = 1.0
+        } else {
+            normalized.interval = max(0.05, normalized.interval)
+        }
+        if !normalized.leeway.isFinite || normalized.leeway < 0 {
+            normalized.leeway = 0.1
+        }
+
+        storedConfiguration = normalized
+        lockScope = normalized.scope
+        let capacity = max(2, normalized.historyCapacity)
         cpuHistory = RingBuffer(capacity: capacity)
         memoryHistory = RingBuffer(capacity: capacity)
         networkDownHistory = RingBuffer(capacity: capacity)
-        networkUpHistory = RingBuffer(capacity: capacity)
-        diskReadHistory = RingBuffer(capacity: capacity)
-        diskWriteHistory = RingBuffer(capacity: capacity)
-        gpuHistory = RingBuffer(capacity: capacity)
-        self.configuration = configuration
-        thermalSampler.refreshInterval = configuration.thermalRefreshInterval
-        mediaSampler.refreshInterval = configuration.mediaRefreshInterval
-
-        var info = SystemProbe.info()
-        bootDate = Date().addingTimeInterval(-info.uptime)
-        info.uptime = SystemProbe.uptime()
-        systemInfo = info
+        timestampHistory = RingBuffer(capacity: capacity)
+        systemInfo = SystemProbe.info()
+        queue.setSpecific(key: queueKey, value: true)
     }
 
-    public private(set) var configuration: Configuration
+    public var configuration: Configuration {
+        lock.withLock { storedConfiguration }
+    }
 
     // MARK: - Reading state
 
@@ -137,43 +152,81 @@ public final class MonitorEngine: @unchecked Sendable {
     /// A real change resets the sampling statistics: the collapsed state runs
     /// two Mach calls (~0.05 ms) and the expanded state reads every process
     /// (~6-10 ms), so averaging across both makes the footer's "采样开销"
-    /// meaningless (and under-reports the open popover by an order of magnitude).
+    /// meaningless.
     public func updateScope(_ mutate: (inout SamplingScope) -> Void) {
+        let current = lock.withLock { lockScope }
+        var scope = current
+        // Called outside the lock: a closure that reads `engine.scope` (or
+        // calls back into the engine) would otherwise deadlock on the
+        // non-recursive unfair lock.
+        mutate(&scope)
+        guard scope != current else { return }
+
+        var catchUpProcesses = false
+        var catchUpPerCore = false
         lock.withLock {
-            var scope = lockScope
-            mutate(&scope)
             guard scope != lockScope else { return }
+            let old = lockScope
             lockScope = scope
             durationAccumulator = 0
             lockStatistics = Statistics()
+            catchUpProcesses = scope.processes && !old.processes && !old.processBaseline
+            catchUpPerCore = scope.perCore && !old.perCore && !old.perCoreBaseline
+        }
+        if catchUpProcesses || catchUpPerCore {
+            scheduleCatchUp(processes: catchUpProcesses, perCore: catchUpPerCore)
+        }
+    }
+
+    /// A module was enabled without a kept baseline (library callers that flip
+    /// scope on and off). Reset the stale baseline and take a short follow-up
+    /// sample so the UI does not sit on one zeroed frame.
+    private func scheduleCatchUp(processes: Bool, perCore: Bool) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if processes { self.processSampler.resetBaseline() }
+            if perCore { self.cpuSampler.resetPerCoreBaseline() }
+            self.queue.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                guard let self, self.running else { return }
+                _ = self.performSample(scope: self.scope, publish: true)
+            }
         }
     }
 
     /// Changes the cadence on a running engine.
-    ///
-    /// Combined with `updateScope` this is what lets the menu bar app drop to
-    /// two Mach calls every few seconds while the popover is closed, and go back
-    /// to a full process table when it is open.
     public func updateInterval(_ interval: TimeInterval, leeway: TimeInterval? = nil) {
         queue.async { [weak self] in
             guard let self else { return }
-            self.configuration.interval = max(0.1, interval)
-            if let leeway { self.configuration.leeway = leeway }
+            let safeInterval = interval.isFinite ? max(0.05, interval) : 1.0
+            self.lock.withLock {
+                self.storedConfiguration.interval = safeInterval
+                if let leeway {
+                    self.storedConfiguration.leeway = leeway.isFinite ? max(0, leeway) : 0.1
+                }
+            }
             self.rescheduleTimer()
         }
     }
 
     private func rescheduleTimer() {
         guard let timer else { return }
+        let interval = max(0.05, configuration.interval)
         let leewayMilliseconds = Int((configuration.leeway * 1000).rounded())
         timer.schedule(
-            deadline: .now() + configuration.interval,
-            repeating: configuration.interval,
+            deadline: .now() + interval,
+            repeating: interval,
             leeway: .milliseconds(max(1, leewayMilliseconds))
         )
     }
 
     // MARK: - Lifecycle
+
+    private func onQueue<T>(_ body: () -> T) -> T {
+        if DispatchQueue.getSpecific(key: queueKey) == true {
+            return body()
+        }
+        return queue.sync(execute: body)
+    }
 
     /// Runs one throwaway pass so that every delta-based metric has a baseline.
     ///
@@ -182,15 +235,21 @@ public final class MonitorEngine: @unchecked Sendable {
     /// come back as zero.
     @discardableResult
     public func prime() -> Snapshot {
-        // Hopping onto the engine queue keeps every sampler single-threaded even
-        // when a caller samples ad hoc while the timer is running.
-        queue.sync { performSample(scope: scope, publish: false) }
+        onQueue { performSample(scope: scope, publish: false) }
+    }
+
+    /// Runs the throwaway baseline pass without blocking the caller.
+    public func primeAsync() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            _ = self.performSample(scope: self.scope, publish: false)
+        }
     }
 
     /// Samples once and returns the result, blocking the caller until done.
     @discardableResult
     public func sampleNow() -> Snapshot {
-        queue.sync { performSample(scope: scope, publish: true) }
+        onQueue { performSample(scope: scope, publish: true) }
     }
 
     /// Queues one extra sample without blocking the caller. Handy right after
@@ -208,11 +267,15 @@ public final class MonitorEngine: @unchecked Sendable {
             guard let self, !self.running else { return }
             self.running = true
 
-            let timer = DispatchSource.makeTimerSource(queue: self.queue)
+            let interval = max(0.05, self.configuration.interval)
             let leewayMilliseconds = Int((self.configuration.leeway * 1000).rounded())
+            let timer = DispatchSource.makeTimerSource(queue: self.queue)
+            // Wait one full interval before the first tick: firing immediately
+            // after `prime()` produced a sub-millisecond delta window whose
+            // rates were noise (and polluted history/statistics).
             timer.schedule(
-                deadline: .now(),
-                repeating: self.configuration.interval,
+                deadline: .now() + interval,
+                repeating: interval,
                 leeway: .milliseconds(max(1, leewayMilliseconds))
             )
             timer.setEventHandler { [weak self] in
@@ -234,15 +297,11 @@ public final class MonitorEngine: @unchecked Sendable {
     }
 
     public func clearHistory() {
-        // The ring buffers belong to the engine queue; mutate them there.
-        queue.sync {
+        onQueue {
             cpuHistory.removeAll()
             memoryHistory.removeAll()
             networkDownHistory.removeAll()
-            networkUpHistory.removeAll()
-            diskReadHistory.removeAll()
-            diskWriteHistory.removeAll()
-            gpuHistory.removeAll()
+            timestampHistory.removeAll()
         }
         lock.withLock {
             lockHistory = History()
@@ -255,23 +314,33 @@ public final class MonitorEngine: @unchecked Sendable {
 
     private func performSample(scope: SamplingScope, publish: Bool) -> Snapshot {
         let start = MachClock.now()
+        let interval = configuration.interval
 
         var snapshot = Snapshot()
         snapshot.timestamp = Date()
 
-        snapshot.cpu = cpuSampler.sample(includePerCore: scope.perCore)
+        snapshot.cpu = cpuSampler.sample(
+            includePerCore: scope.perCore,
+            maxPerCoreGap: max(5.0, interval * 2.5)
+        )
+        if !scope.perCore, scope.perCoreBaseline {
+            cpuSampler.primePerCoreBaseline()
+        }
 
         snapshot.memory = memorySampler.sample()
 
         if scope.processes {
             let result = processSampler.sample(
                 scope: scope,
-                memoryTotal: memorySamplerTotal()
+                memoryTotal: memorySamplerTotal(),
+                interval: interval
             )
             snapshot.processes = result.processes
             snapshot.processCount = result.total
             snapshot.processReadableCount = result.readable
             snapshot.processRestrictedCount = result.restricted
+        } else if scope.processBaseline {
+            processSampler.primeBaseline()
         }
 
         if scope.network {
@@ -293,21 +362,26 @@ public final class MonitorEngine: @unchecked Sendable {
             snapshot.thermal = thermalSampler.sample()
         }
 
-        // Battery also feeds the thermal panel; the property read is cached in
-        // the IORegistry so this costs nothing measurable.
+        // Battery and thermal each know different things: the IORegistry
+        // temperature disappeared on macOS 27 while HID still publishes the gas
+        // gauge sensor; on other machines only the IORegistry has it.
         if scope.battery, snapshot.thermal.batteryTemperature == nil {
             snapshot.thermal.batteryTemperature = snapshot.battery.temperature
         }
+        if scope.battery, snapshot.battery.temperature == nil,
+           let temperature = snapshot.thermal.batteryTemperature {
+            snapshot.battery.temperature = temperature
+        }
 
         var info = systemInfo
-        info.uptime = Date().timeIntervalSince(bootDate)
+        info.uptime = SystemProbe.uptime()
         snapshot.system = info
 
         let elapsed = machDeltaToSeconds(counterDelta(MachClock.now(), start))
         snapshot.sampleDuration = elapsed
 
         if publish {
-            publishSnapshot(snapshot)
+            publishSnapshot(snapshot, interval: interval)
         }
         return snapshot
     }
@@ -316,26 +390,21 @@ public final class MonitorEngine: @unchecked Sendable {
         SystemProbe.memoryTotal
     }
 
-    private func publishSnapshot(_ snapshot: Snapshot) {
+    private func publishSnapshot(_ snapshot: Snapshot, interval: TimeInterval) {
+        var callback: ((Snapshot) -> Void)?
         lock.withLock {
             lockLatest = snapshot
 
             cpuHistory.append(snapshot.cpu.usage)
             memoryHistory.append(snapshot.memory.usedFraction)
             networkDownHistory.append(snapshot.network.received)
-            networkUpHistory.append(snapshot.network.sent)
-            diskReadHistory.append(snapshot.disk.readBytesPerSecond)
-            diskWriteHistory.append(snapshot.disk.writeBytesPerSecond)
-            gpuHistory.append(snapshot.gpu.utilization)
+            timestampHistory.append(snapshot.timestamp.timeIntervalSinceReferenceDate)
 
             var history = History()
             history.cpu = cpuHistory.elements
             history.memory = memoryHistory.elements
             history.networkDown = networkDownHistory.elements
-            history.networkUp = networkUpHistory.elements
-            history.diskRead = diskReadHistory.elements
-            history.diskWrite = diskWriteHistory.elements
-            history.gpu = gpuHistory.elements
+            history.timestamps = timestampHistory.elements.map { Date(timeIntervalSinceReferenceDate: $0) }
             lockHistory = history
 
             var stats = lockStatistics
@@ -344,11 +413,11 @@ public final class MonitorEngine: @unchecked Sendable {
             durationAccumulator += snapshot.sampleDuration
             stats.averageSampleDuration = durationAccumulator / Double(stats.ticks)
             stats.peakSampleDuration = max(stats.peakSampleDuration, snapshot.sampleDuration)
-            let interval = max(0.001, configuration.interval)
-            stats.overheadFraction = stats.averageSampleDuration / interval
+            stats.overheadFraction = stats.averageSampleDuration / max(0.001, interval)
             lockStatistics = stats
+            callback = _onUpdate
         }
 
-        onUpdate?(snapshot)
+        callback?(snapshot)
     }
 }

@@ -281,23 +281,32 @@ public final class MediaEngineSampler {
             dormantSince = now
         }
 
+        // The energy delta needs a minimum averaging window. If the baseline is
+        // younger than that, return the cache without consuming the baseline:
+        // resetting the timestamp every call made sampling every <100 ms
+        // permanently report `available == false` and pay the IOReport cost on
+        // every frame.
+        if previous != nil, previousTimestamp != 0,
+           machDeltaToSeconds(counterDelta(now, previousTimestamp)) <= 0.1 {
+            return cached
+        }
+
         guard let subscription,
               let current = createSamples(subscription, subscribedChannels, nil) else {
             return cached
         }
         let sample = current.takeRetainedValue()
+        let last = previous
+        let lastTimestamp = previousTimestamp
+        previous = sample
+        previousTimestamp = now
 
-        defer {
-            previous = sample
-            previousTimestamp = now
-        }
-
-        guard let last = previous, previousTimestamp != 0, previousTimestamp != now,
+        guard let last, lastTimestamp != 0, lastTimestamp != now,
               let rawDelta = createSamplesDelta(last, sample, nil)
         else { return cached }
         let delta = rawDelta.takeRetainedValue()
 
-        let elapsed = machDeltaToSeconds(counterDelta(now, previousTimestamp))
+        let elapsed = machDeltaToSeconds(counterDelta(now, lastTimestamp))
         guard elapsed > 0.1 else { return cached }
 
         var result = MediaEngineSample()

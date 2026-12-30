@@ -104,7 +104,11 @@ final class SMCClient {
 
     func integer(_ key: String) -> Int? {
         guard let value = double(key), value.isFinite else { return nil }
-        return Int(value.rounded())
+        let rounded = value.rounded()
+        // Keep well inside the exactly-representable integer range so a
+        // corrupted SMC payload can never trap `Int(_:)`.
+        guard abs(rounded) <= 9_007_199_254_740_992 else { return nil }
+        return Int(rounded)
     }
 
     static func decode(type rawType: String, bytes: [UInt8]) -> Double? {
@@ -122,9 +126,12 @@ final class SMCClient {
         case "ui8", "flag":
             guard let first = bytes.first else { return nil }
             return Double(first)
-        case "ui16", "si16":
+        case "ui16":
             guard bytes.count >= 2 else { return nil }
             return Double(be16(bytes))
+        case "si16":
+            guard bytes.count >= 2 else { return nil }
+            return Double(Int16(bitPattern: be16(bytes)))
         case "ui32":
             guard bytes.count >= 4 else { return nil }
             return Double(be32(bytes))
@@ -296,11 +303,21 @@ final class HIDTemperatureReader {
         return roles
     }
 
-    /// Evenly spaced subset, so a capped selection still spans the whole list.
-    private static func strided<T>(_ items: [T], limit: Int) -> [T] {
+    /// Evenly spaced subset that always includes both ends of the list.
+    ///
+    /// The earlier `Int(i * n / limit)` sampling never reached the last item —
+    /// with 7 sensors and a limit of 6 the final sensor was never read — and
+    /// depended on the arbitrary HID enumeration order. Callers sort by name
+    /// first so a given machine always polls the same set.
+    static func strided<T>(_ items: [T], limit: Int) -> [T] {
         guard limit > 0, items.count > limit else { return items }
-        let step = Double(items.count) / Double(limit)
-        return (0..<limit).map { items[Swift.min(items.count - 1, Int(Double($0) * step))] }
+        if limit == 1 { return [items[items.count / 2]] }
+        return (0..<limit).map { index in
+            let position = Int(
+                (Double(index) * Double(items.count - 1) / Double(limit - 1)).rounded()
+            )
+            return items[min(items.count - 1, max(0, position))]
+        }
     }
 
     private let setMatching: SetMatchingFn?
@@ -314,7 +331,9 @@ final class HIDTemperatureReader {
     private var roles: [String] = []
     private var names: [String] = []
     private var built = false
-    private var refreshCountdown = 0
+    private var lastRebuildAt: UInt64 = 0
+    private let rebuildInterval: TimeInterval = 60
+    private let emptyRebuildRetry: TimeInterval = 5
 
     var isAvailable: Bool { client != nil }
 
@@ -354,11 +373,14 @@ final class HIDTemperatureReader {
     func read() -> [SensorSample] {
         guard client != nil, let copyEvent, let getFloatValue else { return [] }
 
-        if !built || refreshCountdown <= 0 {
-            rebuildServiceList()
-            refreshCountdown = 20
+        let now = MachClock.now()
+        let age = lastRebuildAt == 0
+            ? TimeInterval.infinity
+            : machDeltaToSeconds(counterDelta(now, lastRebuildAt))
+        let interval = services.isEmpty ? emptyRebuildRetry : rebuildInterval
+        if !built || age >= interval {
+            rebuildServiceList(at: now)
         }
-        refreshCountdown -= 1
         guard !services.isEmpty else { return [] }
 
         var sensors = [SensorSample]()
@@ -367,7 +389,13 @@ final class HIDTemperatureReader {
         for index in services.indices {
             let opaque = Unmanaged.passUnretained(services[index]).toOpaque()
             guard let eventPointer = copyEvent(opaque, Self.eventTypeTemperature, 0, 0) else { continue }
-            let value = getFloatValue(eventPointer, Self.fieldTemperatureLevel)
+            // Copy rule: the event is +1. Hand it to ARC so it is released
+            // after the value has been read (the earlier raw pointer leaked
+            // one event per sensor per refresh).
+            let event = Unmanaged<CFTypeRef>.fromOpaque(eventPointer).takeRetainedValue()
+            let value = withExtendedLifetime(event) {
+                getFloatValue(eventPointer, Self.fieldTemperatureLevel)
+            }
             // Reject the sentinels HID returns for sensors that are present but
             // not reporting, and any physically implausible reading.
             guard value > 0, value < 150 else { continue }
@@ -378,14 +406,19 @@ final class HIDTemperatureReader {
             sensor.role = roles[index]
             sensors.append(sensor)
         }
+        if sensors.isEmpty {
+            // Every retained handle stopped answering (typically a stale
+            // service after sleep/wake — IOHID events are not retained). Force
+            // a fresh enumeration on the next refresh instead of waiting a
+            // full period with no readings.
+            lastRebuildAt = 0
+        }
         return sensors
     }
 
-    private func rebuildServiceList() {
-        services.removeAll(keepingCapacity: true)
-        names.removeAll(keepingCapacity: true)
-        roles.removeAll(keepingCapacity: true)
+    private func rebuildServiceList(at now: UInt64) {
         built = true
+        lastRebuildAt = now
 
         guard let client, let copyServices, let copyProperty else { return }
 
@@ -396,8 +429,11 @@ final class HIDTemperatureReader {
         guard count > 0 else { return }
 
         var seen = Set<String>()
-        var candidates = [(service: UnsafeMutableRawPointer, name: String)]()
-        candidates.reserveCapacity(count)
+        // Retain each candidate while `array` is still in use: storing raw
+        // pointers and retaining after the loop would rely on `array` outliving
+        // its last use.
+        var entries = [(service: CFTypeRef, name: String)]()
+        entries.reserveCapacity(count)
 
         for index in 0..<count {
             guard let servicePointer = CFArrayGetValueAtIndex(array, index) else { continue }
@@ -410,28 +446,36 @@ final class HIDTemperatureReader {
                 name = (value as? String) ?? ""
             }
             guard !name.isEmpty, seen.insert(name).inserted else { continue }
-            candidates.append((service: service, name: name))
+            let retained = Unmanaged<CFTypeRef>.fromOpaque(service).retain().takeRetainedValue()
+            entries.append((service: retained, name: name))
         }
+        guard !entries.isEmpty else { return }
 
         // Classify the whole list at once, then retain a bounded subset per role.
-        let classifications = Self.classify(names: candidates.map(\.name))
-        var byRole: [String: [(service: UnsafeMutableRawPointer, name: String)]] = [:]
-        for (index, candidate) in candidates.enumerated() {
+        let classifications = Self.classify(names: entries.map(\.name))
+        var byRole: [String: [(service: CFTypeRef, name: String)]] = [:]
+        for (index, entry) in entries.enumerated() {
             guard let role = classifications[index] else { continue }
-            byRole[role, default: []].append(candidate)
+            byRole[role, default: []].append(entry)
         }
 
-        // Roles in sorted order so a given machine always polls the same set.
+        // Roles in sorted order and candidates sorted by name so a given
+        // machine always polls the same set, independent of HID enumeration.
+        var newServices = [CFTypeRef]()
+        var newNames = [String]()
+        var newRoles = [String]()
         for role in byRole.keys.sorted() {
-            for candidate in Self.strided(byRole[role] ?? [], limit: Self.maxPerRole) {
-                // Retain so the reference stays valid between reads.
-                let retained = Unmanaged<CFTypeRef>.fromOpaque(candidate.service)
-                    .retain().takeRetainedValue()
-                services.append(retained)
-                names.append(candidate.name)
-                roles.append(role)
+            let candidates = (byRole[role] ?? []).sorted { $0.name < $1.name }
+            for candidate in Self.strided(candidates, limit: Self.maxPerRole) {
+                newServices.append(candidate.service)
+                newNames.append(candidate.name)
+                newRoles.append(role)
             }
         }
+        guard !newServices.isEmpty else { return }
+        services = newServices
+        names = newNames
+        roles = newRoles
     }
 
     /// One-shot enumeration of **every** published temperature service, with the
@@ -448,7 +492,7 @@ final class HIDTemperatureReader {
         let count = CFArrayGetCount(array)
         guard count > 0 else { return [] }
 
-        var collected = [(service: UnsafeMutableRawPointer, name: String)]()
+        var collected = [(service: CFTypeRef, name: String)]()
         collected.reserveCapacity(count)
         var seen = Set<String>()
 
@@ -463,7 +507,8 @@ final class HIDTemperatureReader {
                 name = (value as? String) ?? ""
             }
             guard !name.isEmpty, seen.insert(name).inserted else { continue }
-            collected.append((service: service, name: name))
+            let retained = Unmanaged<CFTypeRef>.fromOpaque(service).retain().takeRetainedValue()
+            collected.append((service: retained, name: name))
         }
 
         let classifications = Self.classify(names: collected.map(\.name))
@@ -472,8 +517,14 @@ final class HIDTemperatureReader {
         result.reserveCapacity(collected.count)
         for (index, entry) in collected.enumerated() {
             var reading = Double.nan
-            if let eventPointer = copyEvent(entry.service, Self.eventTypeTemperature, 0, 0) {
-                reading = getFloatValue(eventPointer, Self.fieldTemperatureLevel)
+            if let eventPointer = copyEvent(
+                Unmanaged.passUnretained(entry.service).toOpaque(),
+                Self.eventTypeTemperature, 0, 0
+            ) {
+                let event = Unmanaged<CFTypeRef>.fromOpaque(eventPointer).takeRetainedValue()
+                reading = withExtendedLifetime(event) {
+                    getFloatValue(eventPointer, Self.fieldTemperatureLevel)
+                }
             }
             result.append((name: entry.name, value: reading, role: classifications[index]))
         }
@@ -533,8 +584,10 @@ public enum ThermalDiagnostics {
 /// The thermal *pressure* state is refreshed on every call regardless, since it
 /// is a cheap in-process read and is the signal that actually changes fast.
 public final class ThermalSampler {
-    private let smc: SMCClient?
-    private let hid = HIDTemperatureReader()
+    // Created on first use so a disabled thermal module never opens AppleSMC
+    // or creates an IOHIDEventSystemClient.
+    private lazy var smc: SMCClient? = SMCClient()
+    private lazy var hid = HIDTemperatureReader()
 
     /// Seconds between sensor refreshes.
     public var refreshInterval: TimeInterval = 3.0
@@ -557,9 +610,7 @@ public final class ThermalSampler {
     private static let gpuCandidates = ["Tg0D", "Tg0L", "Tg0T", "Tg0P", "TG0D", "TG0P", "TG0T"]
     private static let batteryCandidates = ["TB0T", "TB1T", "TB2T"]
 
-    public init() {
-        smc = SMCClient()
-    }
+    public init() {}
 
     public func sample() -> ThermalSample {
         let now = MachClock.now()
@@ -576,22 +627,45 @@ public final class ThermalSampler {
         var result = ThermalSample()
         result.state = Self.currentThermalState()
 
+        var merged = hid.read()
+        let hidCount = merged.count
+        let hidHasCPU = merged.contains { $0.role == "cpu" }
+        let hidHasGPU = merged.contains { $0.role == "gpu" }
+        let hidHasBattery = merged.contains { $0.role == "battery" }
+        var smcAddedAny = false
+
         if let smc {
             result.fanRPMs = readFans(smc)
+
+            // Fill only the roles HID could not provide. The old code treated
+            // any non-empty HID result (even a lone NAND or battery sensor) as
+            // "HID wins" and never consulted SMC, leaving CPU/GPU nil.
+            let needCPU = !hidHasCPU
+            let needGPU = !hidHasGPU
+            let needBattery = !hidHasBattery
+            if needCPU || needGPU || needBattery {
+                let smcSensors = readSMCTemperatures(smc)
+                for sensor in smcSensors {
+                    let add = (sensor.role == "cpu" && needCPU)
+                        || (sensor.role == "gpu" && needGPU)
+                        || (sensor.role == "battery" && needBattery)
+                    if add {
+                        merged.append(sensor)
+                        smcAddedAny = true
+                    }
+                }
+            }
         }
 
-        let hidSensors = hid.read()
-        if !hidSensors.isEmpty {
-            result.source = "hid"
-            result.sensors = hidSensors
-            Self.classify(sensors: hidSensors, into: &result)
-        } else if let smc {
-            let smcSensors = readSMCTemperatures(smc)
-            if !smcSensors.isEmpty {
+        if !merged.isEmpty {
+            let hidProvidedRole = hidHasCPU || hidHasGPU || hidHasBattery
+            if hidProvidedRole || (hidCount > 0 && !smcAddedAny) {
+                result.source = "hid"
+            } else {
                 result.source = "smc"
-                result.sensors = Array(smcSensors.prefix(32))
-                Self.classify(sensors: smcSensors, into: &result)
             }
+            result.sensors = Array(merged.prefix(32))
+            Self.classify(sensors: merged, into: &result)
         }
 
         cached = result
@@ -601,22 +675,25 @@ public final class ThermalSampler {
     // MARK: - Fans
 
     private func readFans(_ smc: SMCClient) -> [Int] {
-        // A machine that reports zero fans is re-probed occasionally, so a
-        // transient failure at startup does not disable the reading forever.
-        if fanCount == nil || (fanCount == 0 && fanReprobeCountdown <= 0) {
-            fanCount = smc.integer("FNum")
+        if fanReprobeCountdown > 0 { fanReprobeCountdown -= 1 }
+
+        // Re-probe after a failed or zero-fan read. Invalid values (negative,
+        // > 8) reset to nil so a transient bad `FNum` does not disable fan
+        // reporting for the lifetime of the process.
+        if (fanCount == nil || fanCount == 0), fanReprobeCountdown <= 0 {
+            if let reported = smc.integer("FNum"), reported >= 0, reported <= 8 {
+                fanCount = reported
+            } else {
+                fanCount = nil
+            }
             fanReprobeCountdown = 40
         }
-        if fanCount == 0 {
-            fanReprobeCountdown -= 1
-            return []
-        }
-        guard let fanCount, fanCount > 0, fanCount <= 8 else { return [] }
+        guard let count = fanCount, count > 0, count <= 8 else { return [] }
 
         var rpms = [Int]()
-        rpms.reserveCapacity(fanCount)
-        for index in 0..<fanCount {
-            if let rpm = smc.integer("F\(index)Ac") {
+        rpms.reserveCapacity(count)
+        for index in 0..<count {
+            if let rpm = smc.integer("F\(index)Ac"), rpm >= 0, rpm <= 30_000 {
                 rpms.append(rpm)
             }
         }
@@ -626,8 +703,10 @@ public final class ThermalSampler {
     // MARK: - SMC temperature fallback (Intel Macs)
 
     private func readSMCTemperatures(_ smc: SMCClient) -> [SensorSample] {
-        if !smcProbed {
-            smcProbed = true
+        // Keep probing while nothing answered: a transient failure at startup
+        // (SMC busy, key not ready yet) previously marked the probe as done and
+        // left SMC temperatures permanently empty.
+        if !smcProbed || activeTemperatureKeys.isEmpty {
             var probed = [(key: String, role: String)]()
             for key in Self.cpuCandidates where Self.isPlausible(smc.double(key)) {
                 probed.append((key, "cpu"))
@@ -639,6 +718,7 @@ public final class ThermalSampler {
                 probed.append((key, "battery"))
             }
             activeTemperatureKeys = probed
+            smcProbed = !probed.isEmpty
         }
 
         var sensors = [SensorSample]()

@@ -8,9 +8,9 @@ import IOKit
 /// publishes `Device Utilization %`, so that key doubles as the filter.
 public final class GPUSampler {
     private var handles = [io_registry_entry_t]()
-    private var ticksSinceRescan = 0
+    private var names: [io_registry_entry_t: String] = [:]
+    private var ticksSinceRescan = 20
     private let rescanInterval = 20
-    private var cachedName = ""
 
     public init() {}
 
@@ -19,41 +19,62 @@ public final class GPUSampler {
     }
 
     public func sample() -> GPUSample {
-        var result = GPUSample()
+        let result = GPUSample()
 
         ticksSinceRescan += 1
-        if handles.isEmpty || ticksSinceRescan >= rescanInterval {
+        if ticksSinceRescan >= rescanInterval {
             ticksSinceRescan = 0
             rescan()
         }
 
+        var best: GPUSample?
         for handle in handles {
             guard let statistics = ioProperty(handle, "PerformanceStatistics") as? [String: Any],
                   let deviceUtilization = (statistics["Device Utilization %"] as? NSNumber)?.doubleValue
             else { continue }
 
-            result.available = true
-            result.utilization = clamp01(deviceUtilization / 100)
-            result.rendererUtilization = clamp01(
+            var candidate = GPUSample()
+            candidate.available = true
+            candidate.utilization = Self.normalizePercent(deviceUtilization)
+            candidate.rendererUtilization = Self.normalizePercent(
                 (statistics["Renderer Utilization %"] as? NSNumber)?.doubleValue ?? 0
-            ) / 100
-            result.tilerUtilization = clamp01(
+            )
+            candidate.tilerUtilization = Self.normalizePercent(
                 (statistics["Tiler Utilization %"] as? NSNumber)?.doubleValue ?? 0
-            ) / 100
-            result.memoryInUse = (statistics["In use system memory"] as? NSNumber)?.uint64Value ?? 0
-
-            if cachedName.isEmpty {
-                cachedName = ioString(handle, "model") ?? ioEntryName(handle)
+            )
+            candidate.memoryInUse = (statistics["In use system memory"] as? NSNumber)?.uint64Value ?? 0
+            let name: String
+            if let cached = names[handle] {
+                name = cached
+            } else {
+                let resolved = ioString(handle, "model") ?? ioEntryName(handle)
+                names[handle] = resolved
+                name = resolved
             }
-            result.name = cachedName
-            return result
+            candidate.name = name
+
+            // Multiple accelerators (Intel iGPU + dGPU, or an eGPU): report the
+            // busiest one instead of whichever comes first in registry order.
+            if best == nil || candidate.utilization > best!.utilization {
+                best = candidate
+            }
+        }
+
+        if let best {
+            return best
         }
 
         // No accelerator answered — force a fresh enumeration next tick.
-        if !handles.isEmpty && ticksSinceRescan != 0 {
+        if !handles.isEmpty {
             ticksSinceRescan = rescanInterval
         }
         return result
+    }
+
+    /// Raw `PerformanceStatistics` values are percentages in 0...100. Divide
+    /// first, clamp second — clamping first turns every non-zero value into 1%.
+    static func normalizePercent(_ raw: Double) -> Double {
+        clamp01(raw / 100)
     }
 
     private func rescan() {
@@ -80,5 +101,6 @@ public final class GPUSampler {
     private func releaseHandles() {
         for handle in handles { IOObjectRelease(handle) }
         handles.removeAll(keepingCapacity: true)
+        names.removeAll(keepingCapacity: true)
     }
 }

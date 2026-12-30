@@ -11,6 +11,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusBar: StatusBarController?
 
     static func main() {
+        terminateDuplicateInstance()
         let application = NSApplication.shared
         let delegate = AppDelegate()
         application.delegate = delegate
@@ -22,11 +23,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// A single menu bar item and a single sampling engine: a second launch
+    /// focuses the running instance and exits.
+    private static func terminateDuplicateInstance() {
+        let current = NSRunningApplication.current
+        let identifier = Bundle.main.bundleIdentifier
+        let executablePath = Bundle.main.executableURL?.resolvingSymlinksInPath().path
+        let duplicate = NSWorkspace.shared.runningApplications.first { app in
+            guard app.processIdentifier != current.processIdentifier else { return false }
+            if let identifier, app.bundleIdentifier == identifier { return true }
+            if let executablePath, app.executableURL?.resolvingSymlinksInPath().path == executablePath {
+                return true
+            }
+            return false
+        }
+        if let duplicate {
+            duplicate.activate(options: [.activateAllWindows])
+            exit(0)
+        }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Finder / LaunchServices picks up CFBundleIconFile from the bundle.
         // Don't eagerly load the 1024 px icon into NSApplication: that alone
         // adds ~8 MB to the fresh-launch footprint for an LSUIElement app.
         statusBar = StatusBarController()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        statusBar?.shutdown()
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -52,7 +77,7 @@ final class StatusBarController: NSObject {
     private let statusItem: NSStatusItem
     private var panel: PopoverPanel?
     private var hosting: PopoverViewController?
-    private var lastClose = Date.distantPast
+    private var previousApp: NSRunningApplication?
     private var openedAt = Date.distantPast
     private var openedAtLocation = NSPoint.zero
     private var eventMonitor: Any?
@@ -76,7 +101,43 @@ final class StatusBarController: NSObject {
         model.onMenuBarTitleChange = { [weak self] title in
             self?.applyTitle(title)
         }
-        applyTitle(model.menuBarTitle)
+        // No initial applyTitle(): the empty snapshot would briefly show
+        // "0/0 R0 W0". The icon appears immediately and the real numbers
+        // arrive with the first snapshot (~0.4 s).
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(applicationDidResignActive(_:)),
+            name: NSApplication.didResignActiveNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(screenParametersChanged(_:)),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        for name in [
+            NSWorkspace.willSleepNotification,
+            NSWorkspace.screensDidSleepNotification,
+            NSWorkspace.sessionDidResignActiveNotification,
+        ] {
+            workspaceCenter.addObserver(self, selector: #selector(systemWillSleep(_:)), name: name, object: nil)
+        }
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+
+    /// Stops the engine and observers when the app terminates.
+    func shutdown() {
+        removeMonitors()
+        model.stop()
+        NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
     private func applyTitle(_ title: String) {
@@ -85,16 +146,53 @@ final class StatusBarController: NSObject {
         button.image = statusRenderer.image(cpuMemory: parts.cpuMemory, network: parts.network, disk: parts.disk)
         button.imagePosition = .imageOnly
         button.title = ""
-        button.setAccessibilityValue([parts.cpuMemory, parts.network, parts.disk].filter { !$0.isEmpty }.joined(separator: "  "))
+        button.setAccessibilityValue(Self.accessibilitySummary(for: parts))
+    }
+
+    private static func accessibilitySummary(
+        for parts: (cpuMemory: String, network: String, disk: String)
+    ) -> String {
+        var pieces: [String] = []
+        let left = parts.cpuMemory.split(separator: "/").map(String.init)
+        if left.count == 2 {
+            pieces.append("CPU \(left[0])%")
+            pieces.append("内存 \(left[1])%")
+        }
+        for token in parts.network.split(separator: " ") {
+            if let text = rateDescription(String(token), group: "网络") { pieces.append(text) }
+        }
+        for token in parts.disk.split(separator: " ") {
+            if let text = rateDescription(String(token), group: "") { pieces.append(text) }
+        }
+        return pieces.joined(separator: "，")
+    }
+
+    private static func rateDescription(_ token: String, group: String) -> String? {
+        guard let symbol = token.first else { return nil }
+        let rest = String(token.dropFirst())
+        let name: String
+        switch symbol {
+        case "↓": name = "\(group)下行"
+        case "↑": name = "\(group)上行"
+        case "R": name = "磁盘读"
+        case "W": name = "磁盘写"
+        default: return nil
+        }
+        var number = rest
+        var unit = "B/s"
+        if let last = rest.last, rest.count > 1,
+           let mapped = ["B": "B/s", "K": "KB/s", "M": "MB/s", "G": "GB/s", "T": "TB/s"][String(last)] {
+            number = String(rest.dropLast())
+            unit = mapped
+        }
+        return "\(name) \(number) \(unit)"
     }
 
     @objc private func togglePopover(_ sender: Any?) {
         if let panel, panel.isVisible {
-            closePopover()
+            closePopover(restoreFocus: true)
             return
         }
-        // Clicking the status item while the panel is open closes it.
-        if Date().timeIntervalSince(lastClose) < 0.25 { return }
         if let stalePanel = panel {
             // A panel exists but is not visible (e.g. a previous activation
             // race or display change hid it). Drop it before creating a fresh
@@ -105,7 +203,12 @@ final class StatusBarController: NSObject {
             self.panel = nil
             self.hosting = nil
         }
-        guard let button = statusItem.button else { return }
+        if let frontmost = NSWorkspace.shared.frontmostApplication,
+           frontmost.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            previousApp = frontmost
+        } else {
+            previousApp = nil
+        }
 
         let hosting = PopoverViewController(model: model)
         let content = hosting.content
@@ -144,14 +247,14 @@ final class StatusBarController: NSObject {
         self.hosting = hosting
         self.panel = panel
 
-        // Switch the engine to full sampling and publish one pass before the
-        // panel appears, then size it once to the measured content height.
+        // Switch the engine to full sampling; the panel is sized to the latest
+        // known content now and resizes when the first async sample arrives.
         model.setExpanded(true)
         let finalSize = content.preferredSize
         panel.setContentSize(finalSize)
         positionPanel(panel, size: finalSize)
 
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         openedAt = Date()
         openedAtLocation = NSEvent.mouseLocation
         panel.makeKeyAndOrderFront(nil)
@@ -159,7 +262,7 @@ final class StatusBarController: NSObject {
         // already on screen by now, so make sure it actually becomes key.
         DispatchQueue.main.async { [weak self, weak panel] in
             guard let self, let panel, self.panel === panel, panel.isVisible else { return }
-            NSApp.activate(ignoringOtherApps: true)
+            NSApp.activate()
             panel.makeKey()
         }
         installMonitors()
@@ -176,7 +279,11 @@ final class StatusBarController: NSObject {
         let visible = screen.visibleFrame
         var x = buttonRect.midX - width / 2
         x = min(max(x, visible.minX + 8), visible.maxX - width - 8)
-        let y = buttonRect.minY - height - 6
+        var y = buttonRect.minY - height - 6
+        // Keep the whole panel on screen on small displays.
+        let minY = visible.minY + 8
+        let maxY = visible.maxY - height - 8
+        y = maxY >= minY ? min(max(y, minY), maxY) : minY
         panel.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
     }
 
@@ -204,15 +311,32 @@ final class StatusBarController: NSObject {
                 if dx * dx + dy * dy < 20 * 20 { return }
             }
             if self.statusItemScreenFrame.insetBy(dx: -2, dy: -2).contains(location) { return }
-            self.closePopover()
+            self.closePopover(restoreFocus: false)
         }
         keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.keyCode == 53 {
-                self?.closePopover()
+                self?.closePopover(restoreFocus: true)
                 return nil
             }
             return event
         }
+    }
+
+    @objc private func applicationDidResignActive(_ notification: Notification) {
+        guard let panel, panel.isVisible else { return }
+        // Opening the panel can briefly resign active before it becomes key.
+        if Date().timeIntervalSince(openedAt) < 0.5 { return }
+        closePopover(restoreFocus: false)
+    }
+
+    @objc private func screenParametersChanged(_ notification: Notification) {
+        guard let panel, panel.isVisible else { return }
+        positionPanel(panel)
+    }
+
+    @objc private func systemWillSleep(_ notification: Notification) {
+        guard let panel, panel.isVisible else { return }
+        closePopover(restoreFocus: false)
     }
 
     private var statusItemScreenFrame: NSRect {
@@ -231,12 +355,20 @@ final class StatusBarController: NSObject {
         }
     }
 
-    private func closePopover() {
+    private func closePopover(restoreFocus: Bool) {
         guard let panel, panel.isVisible else { return }
-        lastClose = Date()
         panel.orderOut(nil)
         model.setExpanded(false)
         removeMonitors()
+
+        let previous = previousApp
+        previousApp = nil
+        if restoreFocus, let previous, !previous.isTerminated {
+            // Hand activation back to the app the user came from, otherwise
+            // keystrokes keep landing in this accessory app with no key window.
+            NSApp.yieldActivation(to: previous)
+            previous.activate(options: [])
+        }
 
         let closing = panel
         DispatchQueue.main.async { [weak self] in

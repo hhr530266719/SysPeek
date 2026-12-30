@@ -12,7 +12,9 @@ public enum SystemProbe {
 
     public static let pageSize: UInt64 = {
         var size: vm_size_t = 0
-        if host_page_size(mach_host_self(), &size) == KERN_SUCCESS, size > 0 {
+        let host = mach_host_self()
+        defer { mach_port_deallocate(mach_task_self_, host) }
+        if host_page_size(host, &size) == KERN_SUCCESS, size > 0 {
             return UInt64(size)
         }
         return UInt64(sysconf(_SC_PAGESIZE))
@@ -40,13 +42,14 @@ public enum SystemProbe {
         return "macOS \(version.majorVersion).\(version.minorVersion).\(version.patchVersion)"
     }()
 
+    /// Seconds since boot, including time spent asleep.
+    ///
+    /// `mach_continuous_time` is monotonic and unaffected by wall-clock
+    /// adjustments. The earlier `kern.boottime` subtraction jumped when the
+    /// system clock was changed, and its fallback (`systemUptime`, based on
+    /// `mach_absolute_time`) silently dropped every hour the Mac had slept.
     public static func uptime() -> TimeInterval {
-        var boot = timeval()
-        var size = MemoryLayout<timeval>.size
-        guard sysctlbyname("kern.boottime", &boot, &size, nil, 0) == 0 else {
-            return ProcessInfo.processInfo.systemUptime
-        }
-        return Date().timeIntervalSince1970 - Double(boot.tv_sec) - Double(boot.tv_usec) / 1_000_000
+        machDeltaToSeconds(mach_continuous_time())
     }
 
     public static func info() -> SystemInfo {
@@ -107,7 +110,11 @@ public final class MemorySampler {
             result.wired = UInt64(stats.wire_count) * page
             result.compressed = UInt64(stats.compressor_page_count) * page
             result.cached = externalPages
-            result.free = (UInt64(stats.free_count) + UInt64(stats.speculative_count)) * page
+            // `free_count` already includes speculative pages (see
+            // mach/vm_statistics.h: "speculative pages are already accounted
+            // for in free_count"). Adding speculative_count again double-counts
+            // them; vm_stat's "Pages free" is free_count - speculative_count.
+            result.free = UInt64(stats.free_count) * page
             result.used = result.app + result.wired + result.compressed
 
             // `top` counts the file cache as used. Verified against `top`'s own

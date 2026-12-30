@@ -38,6 +38,7 @@ typedef struct
 } DisplayInfos;
 
 CGDisplayCount  getOnlineDisplayInfos(DisplayInfos* displayInfos);
+void            releaseDisplayInfos(DisplayInfos *displays, int count);
 DisplayInfos*   selectDisplay(DisplayInfos *displays, int connectedDisplays, char *displayIdentifier);
 
 IOAVServiceRef  getDefaultDisplayAVService();

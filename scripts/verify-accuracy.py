@@ -103,6 +103,8 @@ def check_memory(binary):
     """
     samples = []
     snapshot = None
+    swap_before = ""
+    swap_after = ""
     # Ten reads over ~3.5 s. The compressor page count alone was measured
     # swinging 6,073 pages (95 MB) across a window this long, while two
     # adjacent reads differ by only ~400 pages -- a short window badly
@@ -110,7 +112,11 @@ def check_memory(binary):
     for index in range(10):
         samples.append(parse_vm_stat(run(["vm_stat"])))
         if index == 4:
+            # Swap usage also moves while the machine is actively paging;
+            # bracket the SysPeek sample with sysctl reads.
+            swap_before = run(["sysctl", "-n", "vm.swapusage"])
             snapshot = syspeek_json(binary, ["--no-processes"])
+            swap_after = run(["sysctl", "-n", "vm.swapusage"])
         time.sleep(0.35)
 
     page_size = samples[0][0]
@@ -138,13 +144,18 @@ def check_memory(binary):
         ours = snapshot["memory"][key]
         spread = hi - lo
         if lo <= ours <= hi:
-            note = f"抖动 {spread / 1048576:.1f} MB，落在区间内"
-        else:
-            # Never a hard failure: the deviation is the size of a transient
-            # that happened while vm_stat was not looking. Printed anyway, so a
-            # systematic offset would be obvious to a reader.
-            note = f"偏差 {(ours - hi) if ours > hi else (lo - ours):,} 字节（抖动 {spread / 1048576:.1f} MB）"
-        record("内存 (vm_stat)", key, ours, f"{lo}‥{hi}", INFO, note)
+            record("内存 (vm_stat)", key, ours, f"{lo}‥{hi}", INFO,
+                   f"抖动 {spread / 1048576:.1f} MB，落在区间内")
+            continue
+        deviation = (lo - ours) if ours < lo else (ours - hi)
+        # Sampling phase accounts for a few envelope widths; anything beyond
+        # that is a real disagreement (wrong field, formula or page size) and
+        # must not hide behind INFO.
+        slack = max(MIN_SLACK, spread * 3)
+        ok = INFO if deviation <= slack else WARN
+        note = (f"偏差 {deviation:,} 字节（抖动 {spread / 1048576:.1f} MB，"
+                f"容差 {slack:,}）")
+        record("内存 (vm_stat)", key, ours, f"{lo}‥{hi}", ok, note)
 
     total = int(run(["sysctl", "-n", "hw.memsize"]).strip())
     ours = snapshot["memory"]["total"]
@@ -168,9 +179,15 @@ def check_memory(binary):
     def to_bytes(value, unit):
         return int(float(value) * units[unit])
 
-    # (used, wired, compressor) triples in bytes.
-    physmem = [(to_bytes(r[0], r[1]), to_bytes(r[2], r[3]), to_bytes(r[4], r[5]))
-               for r in raw_rows]
+    # (used, wired, compressor) triples in bytes, plus the display quantum
+    # of each printed number (whole GiB for "15G", 0.1 MiB for "12.3M", ...).
+    physmem = []
+    quantums = []
+    for r in raw_rows:
+        fields = ((r[0], r[1]), (r[2], r[3]), (r[4], r[5]))
+        physmem.append(tuple(to_bytes(v, u) for v, u in fields))
+        quantums.append(tuple((0.1 if "." in v else 1.0) * units[u]
+                              for v, u in fields))
 
     for label, key, index in (
         ("usedIncludingCached", "usedIncludingCached", 0),
@@ -180,12 +197,21 @@ def check_memory(binary):
         values = sorted(sample[index] for sample in physmem)
         lo, hi = values[0], values[-1]
         spread = hi - lo
+        quantum = int(max(sample[index] for sample in quantums))
         ours = snapshot["memory"][key]
         if lo <= ours <= hi:
             note = f"抖动 {spread / 1048576:.0f} MB，落在区间内"
+            ok = INFO
         else:
-            note = f"偏差 {(ours - hi) if ours > hi else (lo - ours):,} 字节（抖动 {spread / 1048576:.0f} MB）"
-        record("内存 (top)", label, ours, f"{lo}‥{hi}", INFO, note)
+            deviation = (lo - ours) if ours < lo else (ours - hi)
+            # `top` prints coarse units (whole GiB on 16 GB machines) and its
+            # 4-second window overlaps ours, so allow both its display
+            # quantum and normal sampling drift before warning.
+            slack = max(64 * 1024 * 1024, spread * 3, quantum)
+            ok = INFO if deviation <= slack else WARN
+            note = (f"偏差 {deviation:,} 字节（抖动 {spread / 1048576:.0f} MB，"
+                    f"显示粒度 {quantum / 1048576:.0f} MB，容差 {slack:,}）")
+        record("内存 (top)", label, ours, f"{lo}‥{hi}", ok, note)
 
     # Deterministic checks: pure arithmetic on SysPeek's own output plus values
     # that have no timing component. These are the ones that actually gate.
@@ -215,17 +241,26 @@ def check_memory(binary):
            PASS if 0.55 <= ratio <= 1.05 else FAIL,
            "" if 0.55 <= ratio <= 1.05 else "量级不对，页面大小或字段可能有误")
 
-    # Swap comes from a different sysctl but should agree exactly.
-    swap_raw = run(["sysctl", "-n", "vm.swapusage"])
-    match = re.search(r"total = ([\d.]+)M\s+used = ([\d.]+)M", swap_raw)
-    if match:
-        total_swap = int(float(match.group(1)) * 1024 * 1024)
-        used_swap = int(float(match.group(2)) * 1024 * 1024)
+    # Swap comes from a different sysctl and should agree with the bracketing
+    # reads (or stay within 16 MB of them if the machine is paging hard).
+    swap_pattern = re.compile(r"total = ([\d.]+)M\s+used = ([\d.]+)M")
+    before_match = swap_pattern.search(swap_before)
+    after_match = swap_pattern.search(swap_after)
+    if before_match and after_match:
+        total_swap = int(float(after_match.group(1)) * 1024 * 1024)
+        used_values = sorted((
+            int(float(before_match.group(2)) * 1024 * 1024),
+            int(float(after_match.group(2)) * 1024 * 1024),
+        ))
         memory = snapshot["memory"]
         record("内存 (vm_stat)", "swap total", memory["swapTotal"], total_swap,
                PASS if memory["swapTotal"] == total_swap else FAIL)
-        record("内存 (vm_stat)", "swap used", memory["swapUsed"], used_swap,
-               PASS if abs(memory["swapUsed"] - used_swap) <= 1024 * 1024 else FAIL)
+        low, high = used_values
+        slack = max(1024 * 1024, int((high - low) * 0.5) + 1024 * 1024)
+        used_ok = low - slack <= memory["swapUsed"] <= high + slack
+        record("内存 (vm_stat)", "swap used", memory["swapUsed"],
+               f"{low}‥{high}", PASS if used_ok else FAIL,
+               "" if used_ok else f"Δ {min(abs(memory['swapUsed'] - low), abs(memory['swapUsed'] - high)):,}")
 
 
 # -------------------------------------------------------------- 2. battery
@@ -322,9 +357,11 @@ def check_process_memory(binary):
         if theirs is None:
             continue
         ours = process["memory"]
-        # footprint rounds to whole units, so allow the rounding plus a little
-        # drift from allocations between the two reads.
-        tolerance = max(theirs * 0.02, 2 * 1024 * 1024)
+        # footprint rounds to whole units, and an actively allocating process
+        # can move by tens of MB during the seconds it takes footprint to walk
+        # the process list. 10 % / 64 MB still catches a wrong counter or unit
+        # (which is off by a large factor) without flagging live processes.
+        tolerance = max(theirs * 0.10, 64 * 1024 * 1024)
         ok = PASS if abs(ours - theirs) <= tolerance else FAIL
         record("进程内存", f"{process['name'][:22]} ({pid})", ours, int(theirs), ok,
                f"Δ {ours - theirs:+,}")
@@ -408,13 +445,15 @@ def check_disk(binary):
     disk = samples[-1]["disk"]
     raw = run(["iostat", "-d", "-c", "2", "-w", "2"])
 
-    # iostat prints one header block then one row per sample; MB/s is the last
-    # column. Sum across disks.
-    theirs = 0.0
+    # iostat prints a header block then one row per sample; the last row is the
+    # most recent window and matches our latest snapshot. Reading every row (or
+    # only a header) either doubles the reference or misses it entirely.
+    rows = []
     for line in raw.splitlines():
         parts = line.split()
-        if len(parts) == 3 and re.match(r"^[\d.]+$", parts[0]):
-            theirs += float(parts[2]) * 1024 * 1024
+        if len(parts) == 3 and all(re.match(r"^[\d.]+$", part) for part in parts):
+            rows.append(float(parts[2]) * 1024 * 1024)
+    theirs = rows[-1] if rows else 0.0
 
     ours = disk["readBytesPerSecond"] + disk["writeBytesPerSecond"]
     # iostat prints two decimal MB/s, i.e. a 10 KB/s resolution, and the two
@@ -438,14 +477,24 @@ def check_network(binary):
     after = run(["netstat", "-ibn"])
 
     def totals(text):
+        # netstat -ibn lists one row per address on the interface (link, IPv4,
+        # IPv6, ...) with identical byte counters copied onto each row. Summing
+        # every row would count the same traffic four or five times; dedupe the
+        # distinct (Ibytes, Obytes) pairs instead.
         rx = tx = 0
+        seen = set()
         for line in text.splitlines():
             parts = line.split()
             if len(parts) >= 10 and parts[0] == "en0":
                 try:
-                    rx += int(parts[6]); tx += int(parts[9])
+                    pair = (int(parts[6]), int(parts[9]))
                 except ValueError:
-                    pass
+                    continue
+                if pair in seen:
+                    continue
+                seen.add(pair)
+                rx += pair[0]
+                tx += pair[1]
         return rx, tx
 
     rx0, tx0 = totals(before)

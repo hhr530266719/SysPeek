@@ -31,7 +31,7 @@ struct StatusItemRenderer {
     private let iconWidth: CGFloat = 14
     private let iconGap: CGFloat = 3
     private let labelGap: CGFloat = 2.5
-    private let symbolGap: CGFloat = 0.5
+    private let symbolGap: CGFloat = 1.5
     private let pairGap: CGFloat = 4
     private let dividerGap: CGFloat = 4.5
     private let pad: CGFloat = 3

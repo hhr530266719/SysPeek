@@ -11,8 +11,9 @@ extern "C" {
 ///
 /// `preferredName` may be NULL or the name of the current CoreAudio output
 /// device (used to pick the matching display when several are attached).
-/// Returns 0 on success, a negative value on failure. All calls must be
-/// serialised by the caller (SysPeek uses one utility queue).
+/// Returns 0 on success, a negative value on failure. Calls are serialised
+/// internally; they are still slow (I2C), so callers should not run them on
+/// the main thread.
 int ddc_volume_read(const char *preferredName,
                     int *outValue,
                     int *outMax,

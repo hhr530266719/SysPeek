@@ -54,11 +54,12 @@ IOReturn performDDCReadAtChipAddress(IOAVServiceRef avService, UInt32 chipAddres
 }
 
 IOReturn performDDCWriteAtChipAddress(IOAVServiceRef avService, UInt32 chipAddress, DDCPacket *packet) {
-    IOReturn ret;
+    IOReturn ret = kIOReturnSuccess;
 
     for (int i = 0; i < DDC_ITERATIONS; ++i) {
         usleep(DDC_WAIT);
-        if ((ret = IOAVServiceWriteI2C(avService, chipAddress, packet->inputAddr, packet->data, getBytesUsed(packet->data)))) {
+        ret = IOAVServiceWriteI2C(avService, chipAddress, packet->inputAddr, packet->data, getBytesUsed(packet->data));
+        if (ret == kIOReturnSuccess) {
             return ret;
         }
     }

@@ -12,21 +12,34 @@ import Foundation
 ///   `vm_deallocate`. It is only called when per-core detail is actually on
 ///   screen.
 ///
-/// Keeping those split is the difference between a sampler that costs ~2 µs and
-/// one that costs ~40 µs and churns VM mappings every tick.
+/// Both counters are 32-bit (`natural_t`) and wrap after a few weeks of uptime.
+/// They are therefore differenced with wrapping subtraction (`wrappingTickDelta`)
+/// rather than the reset-tolerant `counterDelta`: treating a wrap as "no
+/// information" leaves only the busy ticks in the window and reports 100% CPU.
 public final class CPUSampler {
     private let host: host_t
 
     private struct Ticks {
-        var user: UInt64
-        var system: UInt64
-        var idle: UInt64
-        var nice: UInt64
+        var user: UInt32
+        var system: UInt32
+        var idle: UInt32
+        var nice: UInt32
+    }
+
+    private struct Normalized {
+        var user: Double
+        var system: Double
+        var nice: Double
+        var idle: Double
+        var usage: Double
     }
 
     private var previousAggregate: Ticks?
+    private var lastAggregate: Normalized?
     private var previousCores: [Ticks] = []
     private var hasPrimedCores = false
+    private var lastPerCoreTime: UInt64 = 0
+    private var lastPerCoreUsage: [Double] = []
 
     public init() {
         host = mach_host_self()
@@ -36,42 +49,65 @@ public final class CPUSampler {
         mach_port_deallocate(mach_task_self_, host)
     }
 
-    public func sample(includePerCore: Bool) -> CPUSample {
+    /// - Parameters:
+    ///   - includePerCore: collect per-core detail.
+    ///   - maxPerCoreGap: a per-core baseline older than this is stale (the
+    ///     module was off for a while); the last known values are returned for
+    ///     one frame instead of averaging over the whole gap.
+    public func sample(includePerCore: Bool, maxPerCoreGap: TimeInterval = 5.0) -> CPUSample {
         var result = CPUSample()
 
         if let ticks = readAggregateTicks() {
+            let total = UInt64(ticks.user) &+ UInt64(ticks.system) &+ UInt64(ticks.idle) &+ UInt64(ticks.nice)
             if let previous = previousAggregate {
-                let deltaUser = counterDelta(ticks.user, previous.user)
-                let deltaSystem = counterDelta(ticks.system, previous.system)
-                let deltaIdle = counterDelta(ticks.idle, previous.idle)
-                let deltaNice = counterDelta(ticks.nice, previous.nice)
-                let total = deltaUser &+ deltaSystem &+ deltaIdle &+ deltaNice
-                if total > 0 {
-                    let scale = 1.0 / Double(total)
-                    result.user = Double(deltaUser) * scale
-                    result.system = Double(deltaSystem) * scale
-                    result.nice = Double(deltaNice) * scale
-                    result.idle = Double(deltaIdle) * scale
-                    result.usage = clamp01(result.user + result.system + result.nice)
+                let deltaUser = wrappingTickDelta(ticks.user, previous.user)
+                let deltaSystem = wrappingTickDelta(ticks.system, previous.system)
+                let deltaIdle = wrappingTickDelta(ticks.idle, previous.idle)
+                let deltaNice = wrappingTickDelta(ticks.nice, previous.nice)
+                let deltaTotal = deltaUser &+ deltaSystem &+ deltaIdle &+ deltaNice
+                if deltaTotal > 0 {
+                    apply(
+                        &result,
+                        user: deltaUser,
+                        system: deltaSystem,
+                        nice: deltaNice,
+                        idle: deltaIdle
+                    )
+                } else if let last = lastAggregate {
+                    // The kernel's tick counters have not advanced since the
+                    // last read (they update coarsely). Keep the previous
+                    // valid reading instead of falling through to the default
+                    // `idle = 1`, which reported a bogus 0% CPU.
+                    result.user = last.user
+                    result.system = last.system
+                    result.nice = last.nice
+                    result.idle = last.idle
+                    result.usage = last.usage
+                } else if total > 0 {
+                    apply(
+                        &result,
+                        user: UInt64(ticks.user),
+                        system: UInt64(ticks.system),
+                        nice: UInt64(ticks.nice),
+                        idle: UInt64(ticks.idle)
+                    )
                 }
-            } else {
+            } else if total > 0 {
                 // First observation: fall back to the since-boot average so a
                 // one-shot invocation still prints something meaningful.
-                let total = ticks.user &+ ticks.system &+ ticks.idle &+ ticks.nice
-                if total > 0 {
-                    let scale = 1.0 / Double(total)
-                    result.user = Double(ticks.user) * scale
-                    result.system = Double(ticks.system) * scale
-                    result.nice = Double(ticks.nice) * scale
-                    result.idle = Double(ticks.idle) * scale
-                    result.usage = clamp01(result.user + result.system + result.nice)
-                }
+                apply(
+                    &result,
+                    user: UInt64(ticks.user),
+                    system: UInt64(ticks.system),
+                    nice: UInt64(ticks.nice),
+                    idle: UInt64(ticks.idle)
+                )
             }
             previousAggregate = ticks
         }
 
         if includePerCore {
-            result.perCore = readPerCoreUsage()
+            result.perCore = readPerCore(baselineOnly: false, maxGap: maxPerCoreGap)
             result.perCoreClass = CoreTopology.classes(
                 count: result.perCore.count,
                 efficiencyCores: SystemProbe.efficiencyCores,
@@ -92,6 +128,37 @@ public final class CPUSampler {
         }
 
         return result
+    }
+
+    /// Reads the per-core ticks without producing a reading, so the first
+    /// expanded sample already has a fresh baseline.
+    public func primePerCoreBaseline() {
+        _ = readPerCore(baselineOnly: true, maxGap: .infinity)
+    }
+
+    /// Forgets the per-core baseline (the module was disabled and re-enabled
+    /// without the collapsed-state baseline running in between).
+    public func resetPerCoreBaseline() {
+        hasPrimedCores = false
+        lastPerCoreTime = 0
+    }
+
+    private func apply(_ result: inout CPUSample, user: UInt64, system: UInt64, nice: UInt64, idle: UInt64) {
+        let total = user &+ system &+ nice &+ idle
+        guard total > 0 else { return }
+        let scale = 1.0 / Double(total)
+        result.user = Double(user) * scale
+        result.system = Double(system) * scale
+        result.nice = Double(nice) * scale
+        result.idle = Double(idle) * scale
+        result.usage = clamp01(result.user + result.system + result.nice)
+        lastAggregate = Normalized(
+            user: result.user,
+            system: result.system,
+            nice: result.nice,
+            idle: result.idle,
+            usage: result.usage
+        )
     }
 
     // MARK: - Aggregate
@@ -115,16 +182,16 @@ public final class CPUSampler {
         guard ticks.count >= Int(CPU_STATE_MAX) else { return nil }
 
         return Ticks(
-            user: UInt64(ticks[Int(CPU_STATE_USER)]),
-            system: UInt64(ticks[Int(CPU_STATE_SYSTEM)]),
-            idle: UInt64(ticks[Int(CPU_STATE_IDLE)]),
-            nice: UInt64(ticks[Int(CPU_STATE_NICE)])
+            user: ticks[Int(CPU_STATE_USER)],
+            system: ticks[Int(CPU_STATE_SYSTEM)],
+            idle: ticks[Int(CPU_STATE_IDLE)],
+            nice: ticks[Int(CPU_STATE_NICE)]
         )
     }
 
     // MARK: - Per core
 
-    private func readPerCoreUsage() -> [Double] {
+    private func readPerCoreTicks() -> [Ticks]? {
         var coreCount: natural_t = 0
         var info: processor_info_array_t?
         var infoCount: mach_msg_type_number_t = 0
@@ -132,7 +199,7 @@ public final class CPUSampler {
         let result = host_processor_info(
             host, PROCESSOR_CPU_LOAD_INFO, &coreCount, &info, &infoCount
         )
-        guard result == KERN_SUCCESS, let info else { return [] }
+        guard result == KERN_SUCCESS, let info else { return nil }
 
         defer {
             vm_deallocate(
@@ -144,7 +211,7 @@ public final class CPUSampler {
 
         let stride = Int(CPU_STATE_MAX)
         let cores = Int(coreCount)
-        guard stride > 0, infoCount >= mach_msg_type_number_t(cores * stride) else { return [] }
+        guard stride > 0, infoCount >= mach_msg_type_number_t(cores * stride) else { return nil }
 
         var current = [Ticks]()
         current.reserveCapacity(cores)
@@ -152,33 +219,59 @@ public final class CPUSampler {
             let base = index * stride
             current.append(
                 Ticks(
-                    user: UInt64(UInt32(bitPattern: info[base + Int(CPU_STATE_USER)])),
-                    system: UInt64(UInt32(bitPattern: info[base + Int(CPU_STATE_SYSTEM)])),
-                    idle: UInt64(UInt32(bitPattern: info[base + Int(CPU_STATE_IDLE)])),
-                    nice: UInt64(UInt32(bitPattern: info[base + Int(CPU_STATE_NICE)]))
+                    user: UInt32(bitPattern: info[base + Int(CPU_STATE_USER)]),
+                    system: UInt32(bitPattern: info[base + Int(CPU_STATE_SYSTEM)]),
+                    idle: UInt32(bitPattern: info[base + Int(CPU_STATE_IDLE)]),
+                    nice: UInt32(bitPattern: info[base + Int(CPU_STATE_NICE)])
                 )
             )
         }
+        return current
+    }
+
+    private func readPerCore(baselineOnly: Bool, maxGap: TimeInterval) -> [Double] {
+        guard let current = readPerCoreTicks() else { return [] }
+        let cores = current.count
+        let now = MachClock.now()
+        let elapsed = hasPrimedCores && lastPerCoreTime != 0
+            ? machDeltaToSeconds(counterDelta(now, lastPerCoreTime))
+            : TimeInterval.infinity
+        let canDiff = hasPrimedCores && previousCores.count == cores && elapsed <= maxGap
 
         var usage = [Double](repeating: 0, count: cores)
-        let canDiff = hasPrimedCores && previousCores.count == cores
-        for index in 0..<cores {
-            let now = current[index]
+        if !baselineOnly {
             if canDiff {
-                let previous = previousCores[index]
-                let busy = counterDelta(now.user, previous.user)
-                    &+ counterDelta(now.system, previous.system)
-                    &+ counterDelta(now.nice, previous.nice)
-                let total = busy &+ counterDelta(now.idle, previous.idle)
-                usage[index] = total > 0 ? clamp01(Double(busy) / Double(total)) : 0
+                for index in 0..<cores {
+                    let previous = previousCores[index]
+                    let cur = current[index]
+                    let busy = wrappingTickDelta(cur.user, previous.user)
+                        &+ wrappingTickDelta(cur.system, previous.system)
+                        &+ wrappingTickDelta(cur.nice, previous.nice)
+                    let total = busy &+ wrappingTickDelta(cur.idle, previous.idle)
+                    if total > 0 {
+                        usage[index] = clamp01(Double(busy) / Double(total))
+                    } else if index < lastPerCoreUsage.count {
+                        usage[index] = lastPerCoreUsage[index]
+                    }
+                }
+            } else if hasPrimedCores, lastPerCoreUsage.count == cores {
+                // Stale baseline: show the last known per-core values for this
+                // one frame. The next sample has a fresh delta.
+                usage = lastPerCoreUsage
             } else {
-                let total = now.user &+ now.system &+ now.idle &+ now.nice
-                usage[index] = total > 0 ? clamp01(Double(now.user &+ now.system &+ now.nice) / Double(total)) : 0
+                for index in 0..<cores {
+                    let cur = current[index]
+                    let total = UInt64(cur.user) &+ UInt64(cur.system) &+ UInt64(cur.idle) &+ UInt64(cur.nice)
+                    let busy = UInt64(cur.user) &+ UInt64(cur.system) &+ UInt64(cur.nice)
+                    usage[index] = total > 0 ? clamp01(Double(busy) / Double(total)) : 0
+                }
             }
         }
 
         previousCores = current
         hasPrimedCores = true
-        return usage
+        lastPerCoreTime = now
+        if !baselineOnly { lastPerCoreUsage = usage }
+        return baselineOnly ? [] : usage
     }
 }

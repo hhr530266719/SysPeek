@@ -4,12 +4,16 @@ import os
 
 // MARK: - Mach clock
 
-/// Drift-free monotonic clock built on `mach_absolute_time`.
+/// Drift-free monotonic clock built on `mach_continuous_time`.
 ///
-/// `mach_absolute_time` is the cheapest monotonic clock available on Darwin — it
-/// is a read of an unadjusted counter, with no syscall and no timespec
-/// conversion. All sampling deltas in SysPeek are expressed in these units and
-/// converted once, using a cached timebase, so the hot path never divides.
+/// `mach_continuous_time` is the cheapest monotonic clock on Darwin that keeps
+/// counting while the machine sleeps. The earlier code used
+/// `mach_absolute_time`, which pauses during sleep: after a wake-up the first
+/// sampling window only covered awake time, so rates divided by a too-small
+/// denominator (and refresh throttles thought no time had passed).
+///
+/// All sampling deltas in SysPeek are expressed in these units and converted
+/// once, using a cached timebase, so the hot path never divides.
 public enum MachClock {
     /// nanoseconds-per-tick. Computed once; `mach_timebase_info` is not free.
     public static let timebase: Double = {
@@ -20,7 +24,7 @@ public enum MachClock {
     }()
 
     @inline(__always)
-    public static func now() -> UInt64 { mach_absolute_time() }
+    public static func now() -> UInt64 { mach_continuous_time() }
 }
 
 /// Converts a Mach absolute-time delta into seconds.
@@ -96,43 +100,55 @@ public final class UnfairLock: @unchecked Sendable {
 
 /// Fixed-capacity ring buffer. Appending never allocates after `init`, which is
 /// what lets the history series grow forever without ever touching the heap.
+///
+/// Storage is a plain contiguous array with a moving head index, so reading the
+/// whole series is a pair of `append(contentsOf:)` copies rather than an
+/// `Optional` unwrap plus per-element modulo.
 public struct RingBuffer<Element> {
-    private var storage: [Element?]
-    private var cursor = 0
-    public private(set) var count = 0
+    private var storage: [Element] = []
+    private var head = 0
+    private var maxCapacity: Int
 
     public init(capacity: Int) {
-        storage = Array(repeating: nil, count: max(1, capacity))
+        maxCapacity = max(1, capacity)
+        storage.reserveCapacity(maxCapacity)
     }
 
-    public var capacity: Int { storage.count }
+    public var capacity: Int { maxCapacity }
+
+    public var count: Int { storage.count }
 
     public mutating func append(_ value: Element) {
-        storage[cursor] = value
-        cursor += 1
-        if cursor == storage.count { cursor = 0 }
-        if count < storage.count { count += 1 }
+        if storage.count < maxCapacity {
+            storage.append(value)
+        } else {
+            storage[head] = value
+            head += 1
+            if head == maxCapacity { head = 0 }
+        }
     }
 
     /// Oldest-to-newest contents.
     public var elements: [Element] {
-        guard count > 0 else { return [] }
-        if count < storage.count {
-            return (0..<count).compactMap { storage[$0] }
-        }
-        return (0..<storage.count).compactMap { storage[(cursor + $0) % storage.count] }
+        let count = storage.count
+        if count < maxCapacity || head == 0 { return storage }
+        var result = [Element]()
+        result.reserveCapacity(count)
+        result.append(contentsOf: storage[head...])
+        result.append(contentsOf: storage[..<head])
+        return result
     }
 
     public var last: Element? {
-        guard count > 0 else { return nil }
-        let index = cursor == 0 ? storage.count - 1 : cursor - 1
+        guard !storage.isEmpty else { return nil }
+        if storage.count < maxCapacity { return storage[storage.count - 1] }
+        let index = head == 0 ? maxCapacity - 1 : head - 1
         return storage[index]
     }
 
     public mutating func removeAll() {
-        for index in storage.indices { storage[index] = nil }
-        cursor = 0
-        count = 0
+        storage.removeAll(keepingCapacity: true)
+        head = 0
     }
 }
 
@@ -149,9 +165,22 @@ func safeDivide(_ numerator: Double, _ denominator: Double) -> Double {
     denominator == 0 || denominator.isNaN ? 0 : numerator / denominator
 }
 
-/// Delta between two monotonic counters, tolerant of the (rare) wrap and of a
-/// process being replaced between samples.
+/// Delta between two monotonic counters, tolerant of a process being replaced
+/// between samples.
 @inline(__always)
 func counterDelta(_ current: UInt64, _ previous: UInt64) -> UInt64 {
     current >= previous ? current - previous : 0
+}
+
+/// Delta between two 32-bit CPU tick counters that legitimately wrap.
+///
+/// `host_statistics(HOST_CPU_LOAD_INFO)` and `host_processor_info` return
+/// `natural_t` ticks. On a machine that stays awake for weeks the idle counter
+/// crosses 2^32 and resets; treating that as "no information" (as the generic
+/// `counterDelta` does) leaves only the small busy delta in the window, which
+/// normalizes to a bogus 100% CPU sample. Unsigned wrapping subtraction is the
+/// exact answer.
+@inline(__always)
+func wrappingTickDelta(_ current: UInt32, _ previous: UInt32) -> UInt64 {
+    UInt64(current &- previous)
 }

@@ -10,53 +10,98 @@ public enum Format {
     }
 
     public static func bytes(_ value: Double) -> String {
-        if value < 1 { return "0 B" }
-        var scaled = value
-        var index = 0
-        while scaled >= 1024, index < byteUnits.count - 1 {
+        guard value.isFinite, value >= 1 else { return "0 B" }
+        var (scaled, index) = scale(value, units: byteUnits)
+        var decimals = (scaled >= 100 || index == 0) ? 0 : 1
+        var rounded = roundValue(scaled, decimals: decimals)
+        // Choose the unit *after* rounding: 1048575 B is 1023.999 KB, which
+        // rounds to 1024 KB and must promote to 1.0 MB instead of printing
+        // "1024 KB". Likewise 99.96 KB must print "100 KB", not "100.0 KB".
+        if rounded >= 1024, index < byteUnits.count - 1 {
             scaled /= 1024
             index += 1
+            decimals = (scaled >= 100 || index == 0) ? 0 : 1
+            rounded = roundValue(scaled, decimals: decimals)
+        } else if decimals == 1, rounded >= 100 {
+            decimals = 0
+            rounded = roundValue(scaled, decimals: 0)
         }
-        let decimals = scaled >= 100 || index == 0 ? 0 : 1
-        return String(format: "%.\(decimals)f %@", scaled, byteUnits[index])
+        return String(format: "%.\(decimals)f %@", rounded, byteUnits[index])
     }
 
     public static func rate(_ bytesPerSecond: Double) -> String {
-        if bytesPerSecond < 0.5 { return "0 B/s" }
+        if !bytesPerSecond.isFinite || bytesPerSecond < 0.5 { return "0 B/s" }
         return bytes(bytesPerSecond) + "/s"
     }
 
     /// Compact rate used in the menu bar, where horizontal space is scarce.
+    /// At most four characters (e.g. 0, 512B, 2.2M, 77K, 999K, 9.9K).
     public static func shortRate(_ bytesPerSecond: Double) -> String {
-        if bytesPerSecond < 1 { return "0" }
+        guard bytesPerSecond.isFinite, bytesPerSecond >= 1 else { return "0" }
+        let units = ["B", "K", "M", "G", "T", "P"]
         var scaled = bytesPerSecond
         var index = 0
-        let units = ["B", "K", "M", "G", "T"]
+        // A sub-kilobyte rate that would round to four digits ("1000B") is
+        // promoted to K so the field never grows past four characters.
+        if scaled >= 999.5 {
+            scaled /= 1024
+            index = 1
+        }
         while scaled >= 1024, index < units.count - 1 {
             scaled /= 1024
             index += 1
         }
-        let decimals = scaled >= 100 || index == 0 ? 0 : 1
-        return String(format: "%.\(decimals)f%@", scaled, units[index])
+        var decimals = scaled < 9.95 ? 1 : 0
+        var rounded = roundValue(scaled, decimals: decimals)
+        if rounded >= 1000, index < units.count - 1 {
+            // 1000K..1023K would print five characters; promote to the next
+            // unit (999.6K -> 1.0M) so the field stays within four.
+            scaled /= 1024
+            index += 1
+            decimals = scaled < 9.95 ? 1 : 0
+            rounded = roundValue(scaled, decimals: decimals)
+        } else if decimals == 1, rounded >= 100 {
+            decimals = 0
+            rounded = roundValue(scaled, decimals: 0)
+        }
+        return String(format: "%.\(decimals)f%@", rounded, units[index])
     }
 
     public static func percent(_ fraction: Double, decimals: Int = 0) -> String {
-        String(format: "%.\(decimals)f%%", fraction * 100)
+        guard fraction.isFinite else { return "—" }
+        return String(format: "%.\(decimals)f%%", fraction * 100)
     }
 
     public static func watts(_ value: Double) -> String {
-        String(format: "%.1f W", value)
+        guard value.isFinite else { return "—" }
+        return String(format: "%.1f W", value)
     }
 
     public static func celsius(_ value: Double?) -> String {
-        guard let value else { return "—" }
+        guard let value, value.isFinite else { return "—" }
         return String(format: "%.1f°C", value)
+    }
+
+    private static func scale(_ value: Double, units: [String]) -> (Double, Int) {
+        var scaled = value
+        var index = 0
+        while scaled >= 1024, index < units.count - 1 {
+            scaled /= 1024
+            index += 1
+        }
+        return (scaled, index)
+    }
+
+    private static func roundValue(_ value: Double, decimals: Int) -> Double {
+        let factor = pow(10.0, Double(decimals))
+        return (value * factor).rounded() / factor
     }
 
     // MARK: - Durations
 
     public static func uptime(_ interval: TimeInterval) -> String {
-        let total = Int(interval)
+        guard interval.isFinite, interval >= 0 else { return "—" }
+        let total = Int(min(interval, 1e12))
         let days = total / 86_400
         let hours = (total % 86_400) / 3_600
         let minutes = (total % 3_600) / 60
@@ -70,7 +115,7 @@ public enum Format {
         guard let value, value > 0 else { return "—" }
         let hours = value / 60
         let remainder = value % 60
-        if hours > 0 { return String(format: "%d:%02d", hours, remainder) }
+        if hours > 0 { return "\(hours) 小时 \(remainder) 分" }
         return "\(remainder) 分钟"
     }
 
@@ -82,10 +127,11 @@ public enum Format {
 
     /// Unicode block bar, e.g. `bar(0.4, width: 10)` -> `████░░░░░░`.
     public static func bar(_ fraction: Double, width: Int = 10) -> String {
+        guard width > 0 else { return "" }
         let clamped = clamp01(fraction)
-        let filled = Int((clamped * Double(width)).rounded())
-        return String(repeating: "█", count: min(width, max(0, filled)))
-            + String(repeating: "░", count: max(0, width - filled))
+        let filled = min(width, max(0, Int((clamped * Double(width)).rounded())))
+        return String(repeating: "█", count: filled)
+            + String(repeating: "░", count: width - filled)
     }
 }
 
@@ -130,6 +176,19 @@ public enum Gauge {
         if value <= 0.80 { return .high }
         if value <= 0.90 { return .elevated }
         return .good
+    }
+
+    /// Memory colour follows the kernel's pressure signal rather than a raw
+    /// used-fraction threshold: macOS counts wired and compressed pages as
+    /// "used", so a healthy 8 GB machine routinely sits above 60 % and used to
+    /// render orange even while the pressure level was `normal`.
+    public static func severity(forMemory pressure: MemoryPressure) -> GaugeSeverity {
+        switch pressure {
+        case .normal: return .good
+        case .warning: return .high
+        case .critical: return .critical
+        case .unknown: return .good
+        }
     }
 }
 

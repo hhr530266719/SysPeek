@@ -68,7 +68,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
         static let mono = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         static let header = NSFont.systemFont(ofSize: 9)
         static let warning = NSFont.systemFont(ofSize: 9)
-        static let coreLabel = NSFont.monospacedDigitSystemFont(ofSize: 7, weight: .regular)
+        static let coreLabel = NSFont.monospacedDigitSystemFont(ofSize: 8, weight: .regular)
         static let coreSummaryBold = NSFont.systemFont(ofSize: 8, weight: .bold)
         static let coreSummary = NSFont.monospacedDigitSystemFont(ofSize: 8, weight: .regular)
     }
@@ -117,6 +117,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
         let gpuY: CGFloat?
         let ioY: CGFloat
         let powerY: CGFloat?
+        let thermalY: CGFloat?
         let volumeY: CGFloat
         let divider2Y: CGFloat
         let processY: CGFloat
@@ -145,6 +146,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
     private let volumeSlider = NSSlider(value: 0, minValue: 0, maxValue: 1, target: nil, action: nil)
     private let volumeController = VolumeController()
     private var volumeState = VolumeController.State()
+    private var isDraggingVolume = false
 
     private static let intervalValues: [Double] = [0.5, 1.0, 2.0, 5.0]
 
@@ -154,6 +156,65 @@ final class PopoverView: NSView, NSViewToolTipOwner {
     private var installedTipTags: [NSView.ToolTipTag] = []
     private var installedTipRects: [NSRect] = []
     private var tooltipSyncScheduled = false
+
+    private struct MeasureKey: Hashable {
+        let text: String
+        let font: NSFont
+    }
+
+    private struct AttributeKey: Hashable {
+        let font: NSFont
+        let color: NSColor
+    }
+
+    private var measureCache: [MeasureKey: CGFloat] = [:]
+    private var attributesCache: [AttributeKey: [NSAttributedString.Key: Any]] = [:]
+    private var cachedGeometry: Geometry?
+    private var accessibilityElementCache: [NSAccessibilityElement] = []
+    private var hoveredProcessIndex: Int?
+    private var selectedProcessIndex: Int?
+    private var selectedIdentity: (pid: Int32, start: UInt64)?
+    private var contextProcess: ProcessSample?
+    private var trackingArea: NSTrackingArea?
+
+    private var isDarkAppearance: Bool {
+        effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
+
+    private func resolvedColor(_ color: NSColor) -> NSColor {
+        var resolved = color
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            resolved = color.usingColorSpace(.sRGB) ?? color
+        }
+        return resolved
+    }
+
+    /// Semantic system colours (green, cyan, orange, yellow) fall well below
+    /// WCAG contrast on the light panel background. In light appearance they
+    /// are darkened towards black; dark appearance resolves them unchanged.
+    private func readable(_ color: NSColor) -> NSColor {
+        let base = resolvedColor(color)
+        guard !isDarkAppearance else { return base }
+        return base.blended(withFraction: 0.42, of: .black) ?? base
+    }
+
+    private func memoryPressureTint(_ pressure: MemoryPressure) -> NSColor {
+        switch pressure {
+        case .normal: return .labelColor
+        case .warning: return .systemOrange
+        case .critical: return .systemRed
+        case .unknown: return .secondaryLabelColor
+        }
+    }
+
+    private func thermalStateTint(_ state: ThermalState) -> NSColor {
+        switch state {
+        case .nominal: return .secondaryLabelColor
+        case .fair: return .systemOrange
+        case .serious, .critical: return .systemRed
+        case .unknown: return .secondaryLabelColor
+        }
+    }
 
     /// Called on the main actor when the content height changes (for example
     /// when GPU/battery sections appear after the first full sample).
@@ -193,10 +254,11 @@ final class PopoverView: NSView, NSViewToolTipOwner {
 
         volumeSlider.controlSize = .small
         volumeSlider.isContinuous = true
-        volumeSlider.focusRingType = .none
+        volumeSlider.focusRingType = .default
         volumeSlider.isEnabled = false
         volumeSlider.target = self
         volumeSlider.action = #selector(volumeSliderChanged(_:))
+        volumeSlider.setAccessibilityLabel("音量")
         addSubview(volumeSlider)
         configureSymbolButton(
             muteButton,
@@ -205,9 +267,23 @@ final class PopoverView: NSView, NSViewToolTipOwner {
             tooltip: "静音",
             action: #selector(toggleMute(_:))
         )
+        sortPopup.setAccessibilityLabel("进程排序")
+        intervalPopup.setAccessibilityLabel("采样间隔")
+        setAccessibilityElement(false)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel("SysPeek 监控面板")
         volumeController.onChange = { [weak self] state in
-            self?.volumeState = state
-            self?.updateVolumeControls()
+            guard let self else { return }
+            if self.isDraggingVolume {
+                // Don't yank the slider back to a stale polled value mid-drag.
+                self.volumeState.available = state.available
+                self.volumeState.muted = state.muted
+                self.volumeState.backend = state.backend
+                self.volumeState.deviceName = state.deviceName
+            } else {
+                self.volumeState = state
+            }
+            self.updateVolumeControls()
         }
         updateVolumeControls()
         volumeController.start()
@@ -251,7 +327,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
     private func configurePopup(_ popup: NSPopUpButton, titles: [String], action: Selector) {
         popup.controlSize = .mini
         popup.font = NSFont.systemFont(ofSize: 11)
-        popup.focusRingType = .none
+        popup.focusRingType = .default
         popup.addItems(withTitles: titles)
         popup.target = self
         popup.action = action
@@ -275,11 +351,172 @@ final class PopoverView: NSView, NSViewToolTipOwner {
         }
         button.isBordered = false
         button.contentTintColor = .secondaryLabelColor
-        button.focusRingType = .none
+        button.focusRingType = .default
         button.toolTip = tooltip
+        button.setAccessibilityLabel(tooltip)
         button.target = self
         button.action = action
         addSubview(button)
+    }
+
+    override var acceptsFirstResponder: Bool { true }
+
+    // The panel can open while another app is active; let the first click
+    // select a process row (or open its context menu) instead of only
+    // activating the window.
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        window?.acceptsMouseMovedEvents = true
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let trackingArea {
+            removeTrackingArea(trackingArea)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    // MARK: Process row interaction
+
+    private var processRowStep: CGFloat {
+        Metrics.processRowHeight + Metrics.processSpacing
+    }
+
+    private func processIndex(at point: NSPoint) -> Int? {
+        let snapshot = model.render.snapshot
+        guard !snapshot.processes.isEmpty else { return nil }
+        guard point.x >= Metrics.padding, point.x <= Metrics.width - Metrics.padding else { return nil }
+        let geometry = cachedGeometry ?? makeGeometry(snapshot: snapshot)
+        let dy = point.y - geometry.processRowsY
+        guard dy >= 0 else { return nil }
+        let index = Int(dy / processRowStep)
+        guard index >= 0, index < snapshot.processes.count else { return nil }
+        let offsetInRow = dy - CGFloat(index) * processRowStep
+        guard offsetInRow <= Metrics.processRowHeight else { return nil }
+        return index
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        let index = processIndex(at: convert(event.locationInWindow, from: nil))
+        if index != hoveredProcessIndex {
+            hoveredProcessIndex = index
+            needsDisplay = true
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if hoveredProcessIndex != nil {
+            hoveredProcessIndex = nil
+            needsDisplay = true
+        }
+    }
+
+    private func selectProcess(at index: Int, in processes: [ProcessSample]) {
+        selectedProcessIndex = index
+        let process = processes[index]
+        selectedIdentity = (process.pid, process.startToken)
+    }
+
+    /// Follows the selected process across refreshes when the ranking changes,
+    /// instead of keeping whatever process moved into the old row index.
+    private func syncSelectedProcess() {
+        let processes = model.render.snapshot.processes
+        guard let identity = selectedIdentity else {
+            selectedProcessIndex = nil
+            return
+        }
+        if let index = processes.firstIndex(where: { $0.pid == identity.pid && $0.startToken == identity.start }) {
+            selectedProcessIndex = index
+        } else {
+            selectedIdentity = nil
+            selectedProcessIndex = nil
+        }
+    }
+
+    private func selectedProcess(in processes: [ProcessSample]) -> ProcessSample? {
+        guard let identity = selectedIdentity else { return nil }
+        return processes.first { $0.pid == identity.pid && $0.startToken == identity.start }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        if let index = processIndex(at: convert(event.locationInWindow, from: nil)) {
+            let processes = model.render.snapshot.processes
+            guard index < processes.count else { return }
+            selectProcess(at: index, in: processes)
+            window?.makeFirstResponder(self)
+            needsDisplay = true
+        } else {
+            super.mouseDown(with: event)
+        }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let location = convert(event.locationInWindow, from: nil)
+        guard let index = processIndex(at: location) else { return nil }
+        let processes = model.render.snapshot.processes
+        guard index < processes.count else { return nil }
+        let process = processes[index]
+        selectProcess(at: index, in: processes)
+        contextProcess = process
+        needsDisplay = true
+
+        let menu = NSMenu()
+        menu.addItem(withTitle: "复制 PID (\(process.pid))", action: #selector(copyProcessPID(_:)), keyEquivalent: "")
+        menu.addItem(withTitle: "复制名称", action: #selector(copyProcessName(_:)), keyEquivalent: "")
+        let pathItem = menu.addItem(withTitle: "复制路径", action: #selector(copyProcessPath(_:)), keyEquivalent: "")
+        pathItem.isEnabled = !process.path.isEmpty
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "在活动监视器中打开", action: #selector(openActivityMonitorFromMenu(_:)), keyEquivalent: "")
+        for item in menu.items {
+            item.target = self
+        }
+        return menu
+    }
+
+    @objc private func copyProcessPID(_ sender: Any?) {
+        guard let process = contextProcess else { return }
+        copyToPasteboard(String(process.pid))
+    }
+
+    @objc private func copyProcessName(_ sender: Any?) {
+        guard let process = contextProcess else { return }
+        copyToPasteboard(process.name)
+    }
+
+    @objc private func copyProcessPath(_ sender: Any?) {
+        guard let process = contextProcess, !process.path.isEmpty else { return }
+        copyToPasteboard(process.path)
+    }
+
+    @objc private func openActivityMonitorFromMenu(_ sender: Any?) {
+        model.openActivityMonitor()
+    }
+
+    private func copyToPasteboard(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.contains(.command),
+           event.charactersIgnoringModifiers?.lowercased() == "c" {
+            if let process = selectedProcess(in: model.render.snapshot.processes) {
+                let path = process.path
+                copyToPasteboard(path.isEmpty ? "\(process.pid) \(process.name)" : "\(process.pid) \(process.name) \(path)")
+                return
+            }
+        }
+        super.keyDown(with: event)
     }
 
     @objc private func sortChanged(_ sender: NSPopUpButton) {
@@ -307,8 +544,10 @@ final class PopoverView: NSView, NSViewToolTipOwner {
 
     private func refreshFromModel(notifyHeight: Bool = true) {
         let geometry = makeGeometry(snapshot: model.render.snapshot)
+        cachedGeometry = geometry
         applyControlFrames(geometry)
         syncControlSelections()
+        syncSelectedProcess()
         needsDisplay = true
         if abs(geometry.height - lastHeight) > 0.5 {
             lastHeight = geometry.height
@@ -331,8 +570,11 @@ final class PopoverView: NSView, NSViewToolTipOwner {
         let available = volumeState.available
         volumeSlider.isEnabled = available
         if available {
-            volumeSlider.doubleValue = volumeState.value
+            if !isDraggingVolume {
+                volumeSlider.doubleValue = volumeState.value
+            }
         } else {
+            isDraggingVolume = false
             volumeSlider.doubleValue = 0
         }
 
@@ -383,7 +625,10 @@ final class PopoverView: NSView, NSViewToolTipOwner {
         y += 1 + Metrics.sectionSpacing
 
         let cpuY = y
-        let cpuHeight = Metrics.cpuSectionHeight + (snapshot.cpu.perCore.isEmpty ? 0 : 4 + 30)
+        let coreGridHeight = snapshot.cpu.perCore.isEmpty
+            ? 0
+            : 4 + coreGridLayout(values: snapshot.cpu.perCore, classes: snapshot.cpu.perCoreClass).height
+        let cpuHeight = Metrics.cpuSectionHeight + coreGridHeight
         y += cpuHeight + Metrics.sectionSpacing
 
         let memoryY = y
@@ -403,11 +648,18 @@ final class PopoverView: NSView, NSViewToolTipOwner {
         let hasBattery = snapshot.battery.isPresent
         let hasThermal = snapshot.thermal.source != "unavailable"
         let powerY: CGFloat?
+        let thermalY: CGFloat?
         if hasBattery || hasThermal {
             powerY = y
+            if hasThermal {
+                thermalY = hasBattery ? y + 16 + 5 + Metrics.captionHeight + 5 : y
+            } else {
+                thermalY = nil
+            }
             y += Self.powerSectionHeight(hasBattery: hasBattery, hasThermal: hasThermal) + Metrics.sectionSpacing
         } else {
             powerY = nil
+            thermalY = nil
         }
 
         let volumeY = y
@@ -477,6 +729,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
             gpuY: gpuY,
             ioY: ioY,
             powerY: powerY,
+            thermalY: thermalY,
             volumeY: volumeY,
             divider2Y: divider2Y,
             processY: processY,
@@ -520,7 +773,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
 
         let snapshot = model.render.snapshot
         let history = model.render.history
-        let geometry = makeGeometry(snapshot: snapshot)
+        let geometry = cachedGeometry ?? makeGeometry(snapshot: snapshot)
         hoverTips.removeAll(keepingCapacity: true)
 
         drawHeader(snapshot: snapshot, y: geometry.headerY)
@@ -543,6 +796,121 @@ final class PopoverView: NSView, NSViewToolTipOwner {
         scheduleToolTipSync()
     }
 
+    override func accessibilityChildren() -> [Any]? {
+        var elements = super.accessibilityChildren() ?? []
+        let snapshot = model.render.snapshot
+        guard snapshot.system.chip.isEmpty == false || snapshot.cpu.coreCount > 0 else {
+            return elements
+        }
+        let geometry = cachedGeometry ?? makeGeometry(snapshot: snapshot)
+        let contentWidth = Metrics.width - Metrics.padding * 2
+        let window = self.window
+        var summaries: [NSAccessibilityElement] = []
+
+        // AX clients keep references to these elements between queries, so
+        // they must stay alive for as long as the view does (ephemeral
+        // NSAccessibilityElement instances resolve as invalid UI elements).
+        func add(
+            _ rect: NSRect,
+            label: String,
+            value: String,
+            role: NSAccessibility.Role = .staticText
+        ) {
+            let index = summaries.count
+            let element: NSAccessibilityElement
+            if index < accessibilityElementCache.count {
+                element = accessibilityElementCache[index]
+            } else {
+                element = NSAccessibilityElement()
+                accessibilityElementCache.append(element)
+            }
+            element.setAccessibilityParent(self)
+            element.setAccessibilityRole(role)
+            element.setAccessibilityLabel(label)
+            element.setAccessibilityValue(value)
+            var frame = rect
+            if let window {
+                frame = window.convertToScreen(convert(rect, to: nil))
+            }
+            element.setAccessibilityFrame(frame)
+            summaries.append(element)
+        }
+
+        let cpu = snapshot.cpu
+        add(
+            NSRect(x: Metrics.padding, y: geometry.cpuY, width: contentWidth, height: 16),
+            label: "CPU",
+            value: String(
+                format: "%.1f%%，用户 %.1f%%，系统 %.1f%%，负载 %.2f",
+                cpu.usage * 100, cpu.user * 100, cpu.system * 100, cpu.loadAverage1
+            )
+        )
+        let memory = snapshot.memory
+        add(
+            NSRect(x: Metrics.padding, y: geometry.memoryY, width: contentWidth, height: 16),
+            label: "内存",
+            value: "已用 \(Format.bytes(memory.used))，共 \(Format.bytes(memory.total))，压力 \(memory.pressure.label)"
+        )
+        if let gpuY = geometry.gpuY {
+            let gpu = snapshot.gpu
+            add(
+                NSRect(x: Metrics.padding, y: gpuY, width: contentWidth, height: 16),
+                label: "GPU",
+                value: "使用率 \(Format.percent(gpu.utilization, decimals: 1))，显存 \(Format.bytes(gpu.memoryInUse))"
+            )
+        }
+        add(
+            NSRect(x: Metrics.padding, y: geometry.ioY, width: contentWidth, height: 16),
+            label: "网络",
+            value: "下行 \(Format.rate(snapshot.network.received))，上行 \(Format.rate(snapshot.network.sent))"
+        )
+        add(
+            NSRect(x: Metrics.padding, y: geometry.ioY + 21, width: contentWidth, height: 16),
+            label: "磁盘",
+            value: "读取 \(Format.rate(snapshot.disk.readBytesPerSecond))，写入 \(Format.rate(snapshot.disk.writeBytesPerSecond))"
+        )
+        if let powerY = geometry.powerY, snapshot.battery.isPresent {
+            let battery = snapshot.battery
+            add(
+                NSRect(x: Metrics.padding, y: powerY, width: contentWidth, height: 16),
+                label: "电池",
+                value: "\(battery.percentage)%，\(batteryStateLabel(battery))，健康 \(Format.percent(battery.healthFraction, decimals: 1))"
+            )
+        }
+        if let thermalY = geometry.thermalY {
+            let thermal = snapshot.thermal
+            var parts: [String] = []
+            if let cpuTemp = thermal.cpuTemperature { parts.append("CPU \(Format.celsius(cpuTemp))") }
+            if let gpuTemp = thermal.gpuTemperature { parts.append("GPU \(Format.celsius(gpuTemp))") }
+            if let batteryTemp = thermal.batteryTemperature ?? snapshot.battery.temperature {
+                parts.append("电池 \(Format.celsius(batteryTemp))")
+            }
+            parts.append("热压力 \(thermal.state.label)")
+            add(
+                NSRect(x: Metrics.padding, y: thermalY, width: contentWidth, height: 16),
+                label: "温度",
+                value: parts.joined(separator: "，")
+            )
+        }
+        for (index, process) in snapshot.processes.enumerated() {
+            let rowY = geometry.processRowsY + CGFloat(index) * processRowStep
+            add(
+                NSRect(
+                    x: Metrics.padding,
+                    y: rowY,
+                    width: contentWidth,
+                    height: Metrics.processRowHeight
+                ),
+                label: process.name,
+                value: String(
+                    format: "CPU %.1f%%，内存 %@，PID %d",
+                    process.cpu, Format.bytes(process.memory), process.pid
+                )
+            )
+        }
+        return elements + summaries
+    }
+
     private func drawHeader(snapshot: Snapshot, y: CGFloat) {
         let title = "SysPeek"
         drawText(title, x: Metrics.padding, y: y, width: 80, font: Fonts.title, color: .labelColor)
@@ -557,7 +925,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
             y: y + 3,
             width: uptimeWidth + 1,
             font: Fonts.uptime,
-            color: .tertiaryLabelColor
+            color: .secondaryLabelColor
         )
 
         let chipX = Metrics.padding + titleWidth + 8
@@ -580,6 +948,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
         y += 16 + 4
         drawSparkline(
             values: history.cpu,
+            timestamps: history.timestamps,
             in: NSRect(x: Metrics.padding, y: y, width: Metrics.width - Metrics.padding * 2, height: 18),
             tint: .controlAccentColor,
             normalized: true
@@ -626,17 +995,24 @@ final class PopoverView: NSView, NSViewToolTipOwner {
     private func drawMemory(snapshot: Snapshot, history: MonitorEngine.History, y startY: CGFloat) {
         var y = startY
         let memory = snapshot.memory
-        drawMetricRow(title: "内存", value: memory.usedFraction, tint: nil, y: y)
+        drawMetricRow(
+            title: "内存",
+            value: memory.usedFraction,
+            tint: Palette.color(for: Gauge.severity(forMemory: memory.pressure)),
+            y: y
+        )
         y += 16 + 4
         drawSparkline(
             values: history.memory,
+            timestamps: history.timestamps,
             in: NSRect(x: Metrics.padding, y: y, width: Metrics.width - Metrics.padding * 2, height: 18),
             tint: .systemTeal,
             normalized: true
         )
         y += 18 + 4
 
-        var x = Metrics.padding
+        let contentStartX = Metrics.padding + Metrics.labelWidth + 8
+        var x = contentStartX
         x += drawCaption(
             label: "已用",
             value: Format.bytes(memory.used) + " / " + Format.bytes(memory.total),
@@ -652,7 +1028,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
             ) + 12
         }
         let pressureValue = memory.pressure.label
-        let pressureTint: NSColor = memory.pressure == .normal ? .secondaryLabelColor : .systemOrange
+        let pressureTint = memoryPressureTint(memory.pressure)
         let pressureWidth = captionWidth(label: "压力", value: pressureValue)
         drawCaption(
             label: "压力",
@@ -663,7 +1039,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
         )
         y += Metrics.captionHeight + 4
 
-        x = Metrics.padding
+        x = contentStartX
         x += drawCaption(label: "App", value: Format.bytes(memory.app), x: x, y: y) + 12
         x += drawCaption(label: "联动", value: Format.bytes(memory.wired), x: x, y: y) + 12
         x += drawCaption(label: "压缩", value: Format.bytes(memory.compressed), x: x, y: y) + 12
@@ -677,39 +1053,63 @@ final class PopoverView: NSView, NSViewToolTipOwner {
         drawMetricRow(title: "GPU", value: gpu.utilization, tint: nil, y: y)
         y += 16 + 4
 
-        var x = Metrics.padding
-        x += drawCaption(label: "显存", value: Format.bytes(gpu.memoryInUse), x: x, y: y) + 12
-        x += drawCaption(
-            label: "渲染器",
-            value: Format.percent(gpu.rendererUtilization),
-            x: x,
-            y: y
-        ) + 12
-        if media.available, media.gpuWatts > 0.005 {
-            x += drawCaption(label: "3D 功耗", value: Format.watts(media.gpuWatts), x: x, y: y) + 12
-        }
+        let contentStartX = Metrics.padding + Metrics.labelWidth + 8
+        let contentRight = Metrics.width - Metrics.padding
 
+        // Lay out the right-hand media-engine status first so the left-hand
+        // captions can fit (or drop/truncate) into the space that remains.
+        var leftLimit = contentRight
         if media.available {
             let value: String
+            var tint: NSColor = .labelColor
             if !media.decoderReporting {
                 value = "不可读"
+                tint = .secondaryLabelColor
             } else if media.isHardwareDecoding {
                 value = "硬解中 " + Format.rate(media.decoderBytesPerSecond)
+                tint = .systemGreen
             } else {
                 value = "空闲"
+                tint = .secondaryLabelColor
             }
             let tip = media.decoderReporting
                 ? "IOReport 解码器流量：空闲时为 0，硬解时为数 GB/s"
                 : "此机型（M5）的 IOReport 不产出 AVD 解码器计数器；“不可读”不代表空闲，可看独立进程 VTDecoderXPCService 是否在耗 CPU"
             let width = captionWidth(label: "媒体引擎", value: value)
-            _ = drawCaption(
+            let mediaX = contentRight - width
+            drawCaption(
                 label: "媒体引擎",
                 value: value,
-                tint: media.isHardwareDecoding ? .systemGreen : .secondaryLabelColor,
-                x: Metrics.width - Metrics.padding - width,
+                tint: tint,
+                x: mediaX,
                 y: y,
                 tooltip: tip
             )
+            leftLimit = mediaX - 10
+        }
+
+        var items: [(label: String, value: String)] = [
+            ("显存", Format.bytes(gpu.memoryInUse)),
+            ("渲染器", Format.percent(gpu.rendererUtilization)),
+        ]
+        if gpu.tilerUtilization > 0.005 {
+            items.append(("Tiler", Format.percent(gpu.tilerUtilization)))
+        }
+        if media.available, media.gpuWatts > 0.005 {
+            items.append(("3D 功耗", Format.watts(media.gpuWatts)))
+        }
+        if media.available, media.mediaEngineWatts > 0.005 {
+            items.append(("媒体功耗", Format.watts(media.mediaEngineWatts)))
+        }
+
+        var x = contentStartX
+        for (index, item) in items.enumerated() {
+            let gap: CGFloat = index == 0 ? 0 : 12
+            let available = leftLimit - (x + gap)
+            let width = drawCaption(label: item.label, value: item.value, x: x + gap, y: y, maxWidth: available)
+            if width <= 0 { break }
+            x += gap + width
+            if x >= leftLimit { break }
         }
     }
 
@@ -730,17 +1130,18 @@ final class PopoverView: NSView, NSViewToolTipOwner {
             x: x,
             y: y + 1,
             font: Fonts.mono,
-            color: .systemGreen
+            color: readable(.systemGreen)
         ) + 8
         _ = drawInlineValue(
             "↑ " + Format.rate(network.sent),
             x: x,
             y: y + 1,
             font: Fonts.mono,
-            color: .systemBlue
+            color: readable(.systemBlue)
         )
         drawSparkline(
             values: history.networkDown,
+            timestamps: history.timestamps,
             in: NSRect(
                 x: Metrics.width - Metrics.padding - 56,
                 y: y,
@@ -767,14 +1168,14 @@ final class PopoverView: NSView, NSViewToolTipOwner {
             x: x,
             y: y + 1,
             font: Fonts.mono,
-            color: .systemCyan
+            color: readable(.systemCyan)
         ) + 8
         _ = drawInlineValue(
             "W " + Format.rate(disk.writeBytesPerSecond),
             x: x,
             y: y + 1,
             font: Fonts.mono,
-            color: .systemPurple
+            color: readable(.systemPurple)
         )
         if let root = disk.volumes.first(where: { $0.mountPoint == "/" }) {
             let value = Format.bytes(root.free)
@@ -828,12 +1229,13 @@ final class PopoverView: NSView, NSViewToolTipOwner {
             )
 
             let remaining = Format.minutes(battery.minutesRemaining)
-            let remainingWidth = captionWidth(label: "剩余", value: remaining)
+            let remainingLabel = battery.isCharging ? "充满" : "剩余"
+            let remainingWidth = captionWidth(label: remainingLabel, value: remaining)
             let stateValue = String(format: "%+.1f W", battery.watts)
             let stateLabel = batteryStateLabel(battery)
             let stateWidth = captionWidth(label: stateLabel, value: stateValue)
             let remainingX = Metrics.width - Metrics.padding - remainingWidth
-            drawCaption(label: "剩余", value: remaining, x: remainingX, y: y + 2)
+            drawCaption(label: remainingLabel, value: remaining, tint: .secondaryLabelColor, x: remainingX, y: y + 2)
             drawCaption(
                 label: stateLabel,
                 value: stateValue,
@@ -842,7 +1244,8 @@ final class PopoverView: NSView, NSViewToolTipOwner {
             )
             y += 16 + 5
 
-            var x = Metrics.padding
+            let contentStartX = Metrics.padding + Metrics.labelWidth + 8
+            var x = contentStartX
             x += drawCaption(
                 label: "循环",
                 value: "\(battery.cycleCount) 次",
@@ -853,7 +1256,16 @@ final class PopoverView: NSView, NSViewToolTipOwner {
                 x += drawCaption(
                     label: "健康",
                     value: Format.percent(battery.healthFraction, decimals: 1),
-                    tint: Palette.health(battery.healthFraction),
+                    tint: Palette.color(for: Gauge.severity(forHealth: battery.healthFraction)),
+                    x: x,
+                    y: y
+                ) + 12
+            }
+            if !battery.condition.isEmpty {
+                x += drawCaption(
+                    label: "状态",
+                    value: battery.condition,
+                    tint: battery.condition == "正常" ? .labelColor : .systemOrange,
                     x: x,
                     y: y
                 ) + 12
@@ -879,26 +1291,43 @@ final class PopoverView: NSView, NSViewToolTipOwner {
                 font: Fonts.section,
                 color: .labelColor
             )
-            var x = Metrics.padding + Metrics.labelWidth + 12
-            if let cpu = thermal.cpuTemperature {
-                x += drawCaption(label: "CPU", value: Format.celsius(cpu), x: x, y: y) + 12
-            }
-            if let gpu = thermal.gpuTemperature {
-                x += drawCaption(label: "GPU", value: Format.celsius(gpu), x: x, y: y) + 12
-            }
-            if !thermal.fanRPMs.isEmpty {
-                let fans = thermal.fanRPMs.map(String.init).joined(separator: "/") + " RPM"
-                x += drawCaption(label: "风扇", value: fans, x: x, y: y) + 12
-            }
+            let contentRight = Metrics.width - Metrics.padding
             let stateValue = thermal.state.label
             let stateWidth = captionWidth(label: "热压力", value: stateValue)
+            let stateX = contentRight - stateWidth
             drawCaption(
                 label: "热压力",
                 value: stateValue,
-                tint: thermal.state == .nominal ? .secondaryLabelColor : .systemOrange,
-                x: Metrics.width - Metrics.padding - stateWidth,
+                tint: thermalStateTint(thermal.state),
+                x: stateX,
                 y: y
             )
+            // Fit the left-hand readings into the space left of 热压力 so a
+            // multi-fan list truncates instead of overlapping the right side.
+            let leftLimit = stateX - 10
+            var items: [(label: String, value: String)] = []
+            if let cpu = thermal.cpuTemperature {
+                items.append(("CPU", Format.celsius(cpu)))
+            }
+            if let gpu = thermal.gpuTemperature {
+                items.append(("GPU", Format.celsius(gpu)))
+            }
+            if let batteryTemperature = thermal.batteryTemperature ?? battery.temperature {
+                items.append(("电池", Format.celsius(batteryTemperature)))
+            }
+            if !thermal.fanRPMs.isEmpty {
+                let fans = thermal.fanRPMs.map(String.init).joined(separator: "/") + " RPM"
+                items.append(("风扇", fans))
+            }
+            var x = Metrics.padding + Metrics.labelWidth + 8
+            for (index, item) in items.enumerated() {
+                let gap: CGFloat = index == 0 ? 0 : 12
+                let available = leftLimit - (x + gap)
+                let width = drawCaption(label: item.label, value: item.value, x: x + gap, y: y, maxWidth: available)
+                if width <= 0 { break }
+                x += gap + width
+                if x >= leftLimit { break }
+            }
         }
     }
 
@@ -932,6 +1361,13 @@ final class PopoverView: NSView, NSViewToolTipOwner {
     }
 
     @objc private func volumeSliderChanged(_ sender: NSSlider) {
+        if let type = NSApp.currentEvent?.type {
+            if type == .leftMouseDown || type == .leftMouseDragged {
+                isDraggingVolume = true
+            } else if type == .leftMouseUp {
+                isDraggingVolume = false
+            }
+        }
         let value = sender.doubleValue
         volumeState.value = value
         volumeState.available = true
@@ -964,15 +1400,15 @@ final class PopoverView: NSView, NSViewToolTipOwner {
             y: y + 2,
             width: 90,
             font: Fonts.uptime,
-            color: .tertiaryLabelColor
+            color: .secondaryLabelColor
         )
 
         let contentWidth = Metrics.width - Metrics.padding * 2
         let cpuWidth: CGFloat = 44
         let memoryWidth: CGFloat = 58
-        let secondaryWidth: CGFloat = 58
+        let secondaryLabelWidth: CGFloat = 58
         let gap: CGFloat = 6
-        let nameWidth = contentWidth - cpuWidth - memoryWidth - secondaryWidth - gap * 3
+        let nameWidth = contentWidth - cpuWidth - memoryWidth - secondaryLabelWidth - gap * 3
 
         y = geometry.processColumnsY
         var x = Metrics.padding
@@ -982,7 +1418,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
             y: y,
             width: nameWidth,
             font: Fonts.header,
-            color: .tertiaryLabelColor
+            color: .secondaryLabelColor
         )
         x += nameWidth + gap
         drawText(
@@ -991,7 +1427,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
             y: y,
             width: cpuWidth,
             font: Fonts.header,
-            color: .tertiaryLabelColor,
+            color: .secondaryLabelColor,
             alignment: .right
         )
         x += cpuWidth + gap
@@ -1001,7 +1437,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
             y: y,
             width: memoryWidth,
             font: Fonts.header,
-            color: .tertiaryLabelColor,
+            color: .secondaryLabelColor,
             alignment: .right
         )
         x += memoryWidth + gap
@@ -1009,14 +1445,25 @@ final class PopoverView: NSView, NSViewToolTipOwner {
             secondaryLabel,
             x: x,
             y: y,
-            width: secondaryWidth,
+            width: secondaryLabelWidth,
             font: Fonts.header,
-            color: .tertiaryLabelColor,
+            color: .secondaryLabelColor,
             alignment: .right
         )
 
         y = geometry.processRowsY
-        for process in snapshot.processes {
+        for (index, process) in snapshot.processes.enumerated() {
+            let rowRect = NSRect(
+                x: Metrics.padding - 4,
+                y: y - 1,
+                width: contentWidth + 8,
+                height: Metrics.processRowHeight
+            )
+            if selectedProcessIndex == index {
+                fillRounded(rowRect, radius: 4, color: readable(.controlAccentColor).withAlphaComponent(0.16))
+            } else if hoveredProcessIndex == index {
+                fillRounded(rowRect, radius: 4, color: NSColor.labelColor.withAlphaComponent(isDarkAppearance ? 0.10 : 0.07))
+            }
             let displayName = middleTruncated(process.name, font: Fonts.text, maxWidth: nameWidth)
             drawText(
                 displayName,
@@ -1029,7 +1476,9 @@ final class PopoverView: NSView, NSViewToolTipOwner {
             hoverTips.append(
                 HoverTip(
                     rect: NSRect(x: Metrics.padding, y: y, width: nameWidth, height: Metrics.processRowHeight),
-                    tip: process.path.isEmpty ? process.name : process.path
+                    tip: process.path.isEmpty
+                        ? "PID \(process.pid) · \(process.name)"
+                        : "PID \(process.pid) · \(process.path)"
                 )
             )
 
@@ -1040,7 +1489,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
                 y: y + 1,
                 width: cpuWidth,
                 font: Fonts.mono,
-                color: process.cpu >= 20 ? .systemOrange : .labelColor,
+                color: process.cpu >= 20 ? readable(.systemOrange) : .labelColor,
                 alignment: .right
             )
             x += cpuWidth + gap
@@ -1058,7 +1507,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
                 secondaryValue(for: process),
                 x: x,
                 y: y + 1,
-                width: secondaryWidth,
+                width: secondaryLabelWidth,
                 font: Fonts.mono,
                 color: .secondaryLabelColor,
                 alignment: .right
@@ -1074,7 +1523,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
                 y: warningY + 1,
                 width: contentWidth,
                 font: Fonts.warning,
-                color: .systemOrange.withAlphaComponent(0.85)
+                color: readable(.systemOrange)
             )
         }
     }
@@ -1097,7 +1546,24 @@ final class PopoverView: NSView, NSViewToolTipOwner {
     // MARK: Primitives
 
     private func measure(_ text: String, font: NSFont) -> CGFloat {
-        ceil((text as NSString).size(withAttributes: [.font: font]).width)
+        let key = MeasureKey(text: text, font: font)
+        if let cached = measureCache[key] { return cached }
+        let width = ceil((text as NSString).size(withAttributes: [.font: font]).width)
+        if measureCache.count > 4096 { measureCache.removeAll(keepingCapacity: true) }
+        measureCache[key] = width
+        return width
+    }
+
+    private func attributes(font: NSFont, color: NSColor) -> [NSAttributedString.Key: Any] {
+        let key = AttributeKey(font: font, color: color)
+        if let cached = attributesCache[key] { return cached }
+        let value: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color,
+        ]
+        if attributesCache.count > 1024 { attributesCache.removeAll(keepingCapacity: true) }
+        attributesCache[key] = value
+        return value
     }
 
     private func drawText(
@@ -1111,20 +1577,16 @@ final class PopoverView: NSView, NSViewToolTipOwner {
     ) {
         guard !text.isEmpty else { return }
         let string = text as NSString
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: color,
-        ]
         var drawX = x
         switch alignment {
         case .right:
-            drawX = x + width - string.size(withAttributes: attributes).width
+            drawX = x + width - measure(text, font: font)
         case .center:
-            drawX = x + (width - string.size(withAttributes: attributes).width) / 2
+            drawX = x + (width - measure(text, font: font)) / 2
         default:
             break
         }
-        string.draw(at: NSPoint(x: drawX, y: y), withAttributes: attributes)
+        string.draw(at: NSPoint(x: drawX, y: y), withAttributes: attributes(font: font, color: color))
     }
 
     @discardableResult
@@ -1148,30 +1610,41 @@ final class PopoverView: NSView, NSViewToolTipOwner {
     private func drawCaption(
         label: String,
         value: String,
-        tint: NSColor = .secondaryLabelColor,
+        tint: NSColor = .labelColor,
         x: CGFloat,
         y: CGFloat,
+        maxWidth: CGFloat? = nil,
         tooltip: String? = nil
     ) -> CGFloat {
         let labelWidth = measure(label, font: Fonts.captionLabel)
-        let valueWidth = measure(value, font: Fonts.captionValue)
+        let labelPart = labelWidth + 3
+        var displayValue = value
+        var valueWidth = measure(value, font: Fonts.captionValue)
+        if let maxWidth {
+            let available = maxWidth - labelPart
+            guard available >= 10 else { return 0 }
+            if valueWidth > available {
+                displayValue = truncatedTail(value, font: Fonts.captionValue, maxWidth: available)
+                valueWidth = measure(displayValue, font: Fonts.captionValue)
+            }
+        }
         drawText(
             label,
             x: x,
             y: y,
             width: labelWidth + 1,
             font: Fonts.captionLabel,
-            color: .tertiaryLabelColor
+            color: .secondaryLabelColor
         )
         drawText(
-            value,
-            x: x + labelWidth + 3,
+            displayValue,
+            x: x + labelPart,
             y: y,
             width: valueWidth + 1,
             font: Fonts.captionValue,
-            color: tint
+            color: readable(tint)
         )
-        let width = labelWidth + 3 + valueWidth
+        let width = labelPart + valueWidth
         if let tooltip {
             hoverTips.append(HoverTip(rect: NSRect(x: x, y: y, width: width, height: Metrics.captionHeight), tip: tooltip))
         }
@@ -1214,7 +1687,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
 
     private func drawBar(value: Double, in rect: NSRect, tint: NSColor?) {
         let radius = rect.height / 2
-        fillRounded(rect, radius: radius, color: .labelColor.withAlphaComponent(0.12))
+        fillRounded(rect, radius: radius, color: .labelColor.withAlphaComponent(isDarkAppearance ? 0.12 : 0.16))
         let fraction = clamp01(value)
         guard fraction > 0 else { return }
         let width = max(1, rect.width * fraction)
@@ -1222,19 +1695,37 @@ final class PopoverView: NSView, NSViewToolTipOwner {
         fillRounded(
             fillRect,
             radius: min(radius, width / 2),
-            color: tint ?? Palette.usage(value)
+            color: readable(tint ?? Palette.usage(value))
         )
     }
 
-    private func drawSparkline(values: [Double], in rect: NSRect, tint: NSColor, normalized: Bool) {
+    private func drawSparkline(
+        values: [Double],
+        timestamps: [Date] = [],
+        in rect: NSRect,
+        tint: NSColor,
+        normalized: Bool
+    ) {
         guard values.count > 1 else { return }
-        let peak = max(values.max() ?? 0, normalized ? 1 : 0.000_001)
+        let hasTime = timestamps.count == values.count
+            && (timestamps.last?.timeIntervalSince(timestamps[0]) ?? 0) > 0.001
+        let startTime = timestamps.first?.timeIntervalSinceReferenceDate ?? 0
+        let timeSpan = (timestamps.last?.timeIntervalSinceReferenceDate ?? 0) - startTime
+        // Use a stable "nice" ceiling for raw series so the network curve keeps
+        // one scale across frames instead of renormalising every sample.
+        let peak = normalized ? 1 : niceCeiling(max(values.max() ?? 0, 1))
         let path = NSBezierPath()
         path.lineWidth = 1.3
         path.lineJoinStyle = .round
         path.lineCapStyle = .round
         for (index, value) in values.enumerated() {
-            let x = rect.minX + rect.width * CGFloat(index) / CGFloat(values.count - 1)
+            let fraction: Double
+            if hasTime {
+                fraction = (timestamps[index].timeIntervalSinceReferenceDate - startTime) / timeSpan
+            } else {
+                fraction = Double(index) / Double(values.count - 1)
+            }
+            let x = rect.minX + rect.width * CGFloat(min(1, max(0, fraction)))
             let ratio = min(1, max(0, normalized ? value : value / peak))
             let y = rect.minY + rect.height * (1 - CGFloat(ratio)) * 0.9 + 1
             if index == 0 {
@@ -1243,100 +1734,225 @@ final class PopoverView: NSView, NSViewToolTipOwner {
                 path.line(to: NSPoint(x: x, y: y))
             }
         }
-        tint.withAlphaComponent(0.9).setStroke()
+        readable(tint).withAlphaComponent(0.9).setStroke()
         path.stroke()
     }
 
-    private func drawCoreGrid(values: [Double], classes: [CoreClass], y: CGFloat) {
+    private func niceCeiling(_ value: Double) -> Double {
+        guard value > 0, value.isFinite else { return 1 }
+        let exponent = floor(log10(value))
+        let base = pow(10, exponent)
+        let scaled = value / base
+        let nice: Double
+        if scaled <= 1 { nice = 1 } else if scaled <= 2 { nice = 2 } else if scaled <= 5 { nice = 5 } else { nice = 10 }
+        return nice * base
+    }
+
+    private struct CoreGridLayout {
+        struct Item {
+            let label: String
+            let coreClass: CoreClass
+            let index: Int
+            let value: Double
+            let x: CGFloat
+            let y: CGFloat
+            let width: CGFloat
+        }
+
+        struct Summary {
+            let coreClass: CoreClass
+            let percent: String
+            let x: CGFloat
+            let y: CGFloat
+            let width: CGFloat
+        }
+
+        let items: [Item]
+        let summaries: [Summary]
+        let height: CGFloat
+    }
+
+    /// Responsive core-bar layout: every group gets a uniform item width and,
+    /// when the terminal-like panel is too narrow for all cores in one row,
+    /// wraps into multiple rows (or stacks groups) instead of clipping.
+    private func coreGridLayout(values: [Double], classes: [CoreClass]) -> CoreGridLayout {
         let resolved = classes.count == values.count
             ? classes
             : [CoreClass](repeating: .unknown, count: values.count)
         let groups = CoreTopology.group(values, by: resolved)
+        guard !groups.isEmpty else { return CoreGridLayout(items: [], summaries: [], height: 0) }
+
+        let contentWidth = Metrics.width - Metrics.padding * 2
         let barWidth: CGFloat = 8
-        let barHeight: CGFloat = 20
-        let barSpacing: CGFloat = 2
-        let groupSpacing: CGFloat = 14
-        var x = Metrics.padding
+        let itemSpacing: CGFloat = 2
+        let rowGap: CGFloat = 6
+        let groupGap: CGFloat = 12
+        let summaryGap: CGFloat = 8
+        let blockHeight: CGFloat = 30
 
+        struct GroupPlan {
+            let coreClass: CoreClass
+            let entries: [(label: String, index: Int, value: Double)]
+            let itemWidth: CGFloat
+            let summaryWidth: CGFloat
+            let percent: String
+            let columns: Int
+            let rows: Int
+            let width: CGFloat
+        }
+
+        var plans: [GroupPlan] = []
         for group in groups {
-            var gx = x
-            for (ordinal, item) in group.items.enumerated() {
-                let label = "\(group.coreClass.shortLabel)\(ordinal)"
-                let labelWidth = measure(label, font: Fonts.coreLabel)
-                let itemWidth = max(barWidth, labelWidth)
-                let barX = gx + (itemWidth - barWidth) / 2
-                drawCoreBar(
-                    usage: item.value,
-                    coreClass: group.coreClass,
-                    rect: NSRect(x: barX, y: y, width: barWidth, height: barHeight)
-                )
-                drawText(
-                    label,
-                    x: gx,
-                    y: y + barHeight + 1,
-                    width: itemWidth,
-                    font: Fonts.coreLabel,
-                    color: .tertiaryLabelColor,
-                    alignment: .center
-                )
-                let tip = "\(group.coreClass.label) \(ordinal)（逻辑 CPU \(item.index)）：\(Format.percent(item.value, decimals: 1))"
-                hoverTips.append(
-                    HoverTip(
-                        rect: NSRect(x: gx, y: y, width: itemWidth, height: 30),
-                        tip: tip
-                    )
-                )
-                gx += itemWidth + barSpacing
+            let entries = group.items.enumerated().map { ordinal, item in
+                (label: "\(group.coreClass.shortLabel)\(ordinal)", index: item.index, value: item.value)
             }
-
+            let itemWidth = max(
+                barWidth,
+                entries.map { measure($0.label, font: Fonts.coreLabel) }.max() ?? barWidth
+            )
             let average = group.items.map(\.value).reduce(0, +) / Double(max(1, group.items.count))
-            let short = group.coreClass.shortLabel
             let percent = Format.percent(average, decimals: 0)
-            let summaryX = gx + 2
             let summaryWidth = max(
-                measure(short, font: Fonts.coreSummaryBold),
+                measure(group.coreClass.shortLabel, font: Fonts.coreSummaryBold),
                 measure(percent, font: Fonts.coreSummary)
             )
-            drawText(
-                short,
-                x: summaryX,
-                y: y + 8,
-                width: summaryWidth,
-                font: Fonts.coreSummaryBold,
-                color: Palette.core(group.coreClass)
+            let itemsArea = max(1, contentWidth - summaryGap - summaryWidth)
+            let maxColumns = max(1, Int((itemsArea + itemSpacing) / (itemWidth + itemSpacing)))
+            let columns = min(entries.count, maxColumns)
+            let visibleColumns = min(entries.count, columns)
+            let itemsWidth = CGFloat(visibleColumns) * itemWidth
+                + CGFloat(max(0, visibleColumns - 1)) * itemSpacing
+            let rows = (entries.count + columns - 1) / columns
+            let width = min(contentWidth, itemsWidth + summaryGap + summaryWidth)
+            plans.append(GroupPlan(
+                coreClass: group.coreClass,
+                entries: entries,
+                itemWidth: itemWidth,
+                summaryWidth: summaryWidth,
+                percent: percent,
+                columns: columns,
+                rows: rows,
+                width: width
+            ))
+        }
+
+        var items: [CoreGridLayout.Item] = []
+        var summaries: [CoreGridLayout.Summary] = []
+        var cursorX: CGFloat = 0
+        var cursorY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        for plan in plans {
+            if cursorX > 0, cursorX + plan.width > contentWidth {
+                cursorX = 0
+                cursorY += rowHeight + groupGap
+                rowHeight = 0
+            }
+            let groupX = Metrics.padding + cursorX
+            let visibleColumns = min(plan.entries.count, plan.columns)
+            let itemsWidth = CGFloat(visibleColumns) * plan.itemWidth
+                + CGFloat(max(0, visibleColumns - 1)) * itemSpacing
+            for (index, entry) in plan.entries.enumerated() {
+                let row = index / plan.columns
+                let column = index % plan.columns
+                let x = groupX + CGFloat(column) * (plan.itemWidth + itemSpacing)
+                let y = cursorY + CGFloat(row) * (blockHeight + rowGap)
+                items.append(CoreGridLayout.Item(
+                    label: entry.label,
+                    coreClass: plan.coreClass,
+                    index: entry.index,
+                    value: entry.value,
+                    x: x,
+                    y: y,
+                    width: plan.itemWidth
+                ))
+            }
+            summaries.append(CoreGridLayout.Summary(
+                coreClass: plan.coreClass,
+                percent: plan.percent,
+                x: groupX + itemsWidth + summaryGap,
+                y: cursorY,
+                width: plan.summaryWidth
+            ))
+            cursorX += plan.width + groupGap
+            rowHeight = max(
+                rowHeight,
+                CGFloat(plan.rows) * blockHeight + CGFloat(plan.rows - 1) * rowGap
+            )
+        }
+        return CoreGridLayout(items: items, summaries: summaries, height: cursorY + rowHeight)
+    }
+
+    private func drawCoreGrid(values: [Double], classes: [CoreClass], y startY: CGFloat) {
+        let layout = coreGridLayout(values: values, classes: classes)
+        let barWidth: CGFloat = 8
+        let barHeight: CGFloat = 20
+        for item in layout.items {
+            let barX = item.x + (item.width - barWidth) / 2
+            drawCoreBar(
+                usage: item.value,
+                coreClass: item.coreClass,
+                rect: NSRect(x: barX, y: startY + item.y, width: barWidth, height: barHeight)
             )
             drawText(
-                percent,
-                x: summaryX,
-                y: y + 18,
-                width: summaryWidth,
+                item.label,
+                x: item.x,
+                y: startY + item.y + barHeight + 1,
+                width: item.width,
+                font: Fonts.coreLabel,
+                color: .secondaryLabelColor,
+                alignment: .center
+            )
+            let ordinal = item.label.dropFirst()
+            let tip = "\(item.coreClass.label) \(ordinal)（逻辑 CPU \(item.index)）：\(Format.percent(item.value, decimals: 1))"
+            hoverTips.append(
+                HoverTip(
+                    rect: NSRect(x: item.x, y: startY + item.y, width: item.width, height: 30),
+                    tip: tip
+                )
+            )
+        }
+        for summary in layout.summaries {
+            drawText(
+                summary.coreClass.shortLabel,
+                x: summary.x,
+                y: startY + summary.y + 8,
+                width: summary.width,
+                font: Fonts.coreSummaryBold,
+                color: readable(Palette.core(summary.coreClass))
+            )
+            drawText(
+                summary.percent,
+                x: summary.x,
+                y: startY + summary.y + 18,
+                width: summary.width,
                 font: Fonts.coreSummary,
                 color: .secondaryLabelColor
             )
-            x = summaryX + summaryWidth + groupSpacing
         }
     }
 
     private func drawCoreBar(usage: Double, coreClass: CoreClass, rect: NSRect) {
-        fillRounded(rect, radius: 1, color: .labelColor.withAlphaComponent(0.1))
+        fillRounded(rect, radius: 1, color: .labelColor.withAlphaComponent(isDarkAppearance ? 0.1 : 0.14))
         let fraction = clamp01(usage)
-        let fillHeight = max(1, rect.height * fraction)
+        let fillHeight = rect.height * fraction
+        // A 0 % core draws only its track; a 1 pt coloured stub read as load.
+        guard fillHeight >= 0.75 else { return }
         let fillRect = NSRect(
             x: rect.minX,
             y: rect.maxY - fillHeight,
             width: rect.width,
             height: fillHeight
         )
-        let hue = Palette.core(coreClass)
+        let hue = readable(Palette.core(coreClass))
         fillRounded(
             fillRect,
             radius: min(1, fillHeight / 2),
-            color: hue.withAlphaComponent(0.35 + 0.65 * fraction)
+            color: hue.withAlphaComponent(0.45 + 0.55 * fraction)
         )
         if usage >= 0.85 {
             let outline = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 1, yRadius: 1)
             outline.lineWidth = 1
-            NSColor.systemRed.withAlphaComponent(0.9).setStroke()
+            readable(.systemRed).withAlphaComponent(0.9).setStroke()
             outline.stroke()
         }
     }
@@ -1356,17 +1972,24 @@ final class PopoverView: NSView, NSViewToolTipOwner {
     }
 
     private func middleTruncated(_ text: String, font: NSFont, maxWidth: CGFloat) -> String {
-        guard measure(text, font: font) > maxWidth else { return text }
+        guard measure(text, font: font) > maxWidth, maxWidth > 0 else { return text }
         let chars = Array(text)
         let ellipsis = "…"
-        var keep = chars.count - 1
-        while keep > 1 {
+        var low = 1
+        var high = chars.count - 1
+        var best = ellipsis
+        while low <= high {
+            let keep = (low + high) / 2
             let left = (keep + 1) / 2
             let candidate = String(chars.prefix(left)) + ellipsis + String(chars.suffix(keep - left))
-            if measure(candidate, font: font) <= maxWidth { return candidate }
-            keep -= 1
+            if measure(candidate, font: font) <= maxWidth {
+                best = candidate
+                low = keep + 1
+            } else {
+                high = keep - 1
+            }
         }
-        return ellipsis
+        return best
     }
 
     private var secondaryLabel: String {
@@ -1374,6 +1997,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
         case .energy: return "能耗"
         case .disk: return "磁盘"
         case .wakeups: return "唤醒"
+        case .pid: return "PID"
         default: return "线程"
         }
     }
@@ -1383,6 +2007,7 @@ final class PopoverView: NSView, NSViewToolTipOwner {
         case .energy: return String(format: "%.2f W", process.energyWatts)
         case .disk: return Format.shortRate(process.diskTotal) + "/s"
         case .wakeups: return String(format: "%.0f", process.wakeups)
+        case .pid: return "\(process.pid)"
         default: return process.threads > 0 ? "\(process.threads)" : "—"
         }
     }
